@@ -1,0 +1,19 @@
+name = "echostudio-cloud"
+pages_build_output_dir = "dist"
+compatibility_date = "2024-11-01"
+
+# 1. 创建 D1 数据库后，将 database_id 替换为你的真实 ID：
+#    npx wrangler d1 create echostudio-db
+[[d1_databases]]
+binding = "DB"
+database_name = "echostudio-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+# 2. 创建 R2 存储桶用于存放云端课文音频：
+#    npx wrangler r2 bucket create echostudio-audio
+[[r2_buckets]]
+binding = "AUDIO_BUCKET"
+bucket_name = "echostudio-audio"
+
+# 3. 管理员密钥请在 Cloudflare Pages 后台 Settings -> Environment variables 中配置 Secret：
+#    变量名: ADMIN_KEY   值: 你自定义的管理员密码

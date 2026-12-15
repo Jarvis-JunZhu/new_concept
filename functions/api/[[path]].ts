@@ -1,0 +1,368 @@
+// Cloudflare Pages Function: 统一处理云端教材、课文与 R2 音频存储接口
+
+interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  run(): Promise<{ success: boolean }>;
+}
+
+interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+  batch(statements: D1PreparedStatement[]): Promise<unknown[]>;
+}
+
+interface R2ObjectBody {
+  body: ReadableStream;
+  size: number;
+  httpMetadata?: { contentType?: string };
+  writeHttpMetadata(headers: Headers): void;
+}
+
+interface R2Bucket {
+  get(key: string, options?: { range?: { offset?: number; length?: number; suffix?: number } }): Promise<R2ObjectBody | null>;
+  put(key: string, value: ArrayBuffer | ReadableStream | string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+}
+
+interface Env {
+  DB?: D1Database;
+  AUDIO_BUCKET?: R2Bucket;
+  ADMIN_KEY?: string;
+}
+
+interface EventContext {
+  request: Request;
+  env: Env;
+  params: { path?: string | string[] };
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function verifyAdmin(request: Request, env: Env): Response | null {
+  const configured = env.ADMIN_KEY?.trim();
+  if (!configured) {
+    return jsonResponse(
+      { error: '云端未配置 ADMIN_KEY 环境变量，请先在 Cloudflare Pages 后台设置管理员密钥' },
+      500
+    );
+  }
+  const provided = request.headers.get('X-Admin-Key')?.trim();
+  if (!provided || provided !== configured) {
+    return jsonResponse({ error: '管理员密钥无效或无权限' }, 401);
+  }
+  return null;
+}
+
+function mapBookRow(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    shortName: String(row.short_name ?? ''),
+    name: String(row.name ?? ''),
+    enName: String(row.en_name ?? ''),
+    totalLessons: Number(row.total_lessons ?? 20),
+    description: String(row.description ?? ''),
+    stages: JSON.parse(String(row.stages_json ?? '[]')),
+    isPublished: Number(row.is_published ?? 1) === 1,
+    sortOrder: Number(row.sort_order ?? 100),
+    readyCount: Number(row.ready_count ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+  };
+}
+
+function mapLessonRow(row: Record<string, unknown>) {
+  return {
+    bookId: String(row.book_id),
+    id: Number(row.lesson_id),
+    unit: Number(row.unit ?? 1),
+    title: String(row.title ?? ''),
+    zhTitle: String(row.zh_title ?? ''),
+    grammarFocus: JSON.parse(String(row.grammar_focus_json ?? '[]')),
+    isPlayable: true,
+    sentences: JSON.parse(String(row.sentences_json ?? '[]')),
+    grammarClozes: [],
+    syntaxOrders: [],
+    updatedAt: Number(row.updated_at ?? 0),
+  };
+}
+
+export async function onRequest(context: EventContext): Promise<Response> {
+  const { request, env } = context;
+  const url = new URL(request.url);
+  const subPath = url.pathname.replace(/^\/api\/?/, '');
+  const method = request.method.toUpperCase();
+
+  // 1. 音频文件流式读取（R2，支持 Range，支持移动端 Safari 播放）
+  if (subPath.startsWith('audio/') && method === 'GET') {
+    if (!env.AUDIO_BUCKET) {
+      return jsonResponse({ error: 'R2 AUDIO_BUCKET 未绑定' }, 503);
+    }
+    const key = decodeURIComponent(subPath.slice('audio/'.length));
+    const rangeHeader = request.headers.get('Range');
+
+    if (rangeHeader) {
+      const m = /bytes=(\d+)-(\d*)/.exec(rangeHeader);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Number(m[2]) : undefined;
+        const obj = await env.AUDIO_BUCKET.get(key, {
+          range: end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start },
+        });
+        if (!obj) return new Response('Audio not found', { status: 404 });
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);
+        if (!headers.get('Content-Type')) headers.set('Content-Type', 'audio/wav');
+        const actualEnd = end !== undefined ? Math.min(end, obj.size - 1) : obj.size - 1;
+        headers.set('Content-Range', `bytes ${start}-${actualEnd}/${obj.size}`);
+        headers.set('Accept-Ranges', 'bytes');
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        return new Response(obj.body, { status: 206, headers });
+      }
+    }
+
+    const obj = await env.AUDIO_BUCKET.get(key);
+    if (!obj) return new Response('Audio not found', { status: 404 });
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    if (!headers.get('Content-Type')) headers.set('Content-Type', 'audio/wav');
+    headers.set('Accept-Ranges', 'bytes');
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    return new Response(obj.body, { status: 200, headers });
+  }
+
+  // 2. 健康检查
+  if (subPath === 'health' && method === 'GET') {
+    return jsonResponse({
+      ok: Boolean(env.DB),
+      hasDb: Boolean(env.DB),
+      hasBucket: Boolean(env.AUDIO_BUCKET),
+      hasAdminKey: Boolean(env.ADMIN_KEY),
+    });
+  }
+
+  if (!env.DB) {
+    return jsonResponse(
+      { error: '云端数据库 D1 尚未绑定，请先按 wrangler.toml 配置 DB 与 AUDIO_BUCKET' },
+      503
+    );
+  }
+
+  // 3. 普通用户公开接口：列出已发布云端教材
+  if (subPath === 'cloud/books' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT b.*, (SELECT COUNT(*) FROM lessons l WHERE l.book_id = b.id) AS ready_count
+       FROM books b
+       WHERE b.is_published = 1
+       ORDER BY b.sort_order ASC, b.updated_at DESC`
+    ).all();
+    return jsonResponse({ books: results.map(mapBookRow) });
+  }
+
+  // 4. 普通用户公开接口：按教材 ID 拉取全部课文（勾选加载）
+  const cloudBookLessonsMatch = /^cloud\/books\/([^/]+)\/lessons$/.exec(subPath);
+  if (cloudBookLessonsMatch && method === 'GET') {
+    const bookId = decodeURIComponent(cloudBookLessonsMatch[1]);
+    const bookRow = await env.DB.prepare(
+      `SELECT b.*, (SELECT COUNT(*) FROM lessons l WHERE l.book_id = b.id) AS ready_count
+       FROM books b WHERE b.id = ? AND b.is_published = 1`
+    )
+      .bind(bookId)
+      .first();
+    if (!bookRow) {
+      return jsonResponse({ error: '教材不存在或未发布' }, 404);
+    }
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM lessons WHERE book_id = ? ORDER BY lesson_id ASC`
+    )
+      .bind(bookId)
+      .all();
+
+    return jsonResponse({
+      book: mapBookRow(bookRow),
+      lessons: results.map(mapLessonRow),
+    });
+  }
+
+  // ======================== 以下为管理员鉴权接口 ========================
+  const authErr = verifyAdmin(request, env);
+  if (authErr) return authErr;
+
+  if (subPath === 'admin/verify' && method === 'POST') {
+    return jsonResponse({ ok: true });
+  }
+
+  if (subPath === 'admin/books' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT b.*, (SELECT COUNT(*) FROM lessons l WHERE l.book_id = b.id) AS ready_count
+       FROM books b
+       ORDER BY b.sort_order ASC, b.updated_at DESC`
+    ).all();
+    return jsonResponse({ books: results.map(mapBookRow) });
+  }
+
+  if (subPath === 'admin/books' && method === 'POST') {
+    const body = (await request.json()) as {
+      id: string;
+      shortName: string;
+      name: string;
+      enName?: string;
+      totalLessons: number;
+      description?: string;
+      stages: unknown[];
+      isPublished?: boolean;
+      sortOrder?: number;
+    };
+    if (!body.id || !body.shortName) {
+      return jsonResponse({ error: '教材 id 和 shortName 不能为空' }, 400);
+    }
+    const now = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO books (id, short_name, name, en_name, total_lessons, description, stages_json, is_published, sort_order, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         short_name = excluded.short_name,
+         name = excluded.name,
+         en_name = excluded.en_name,
+         total_lessons = excluded.total_lessons,
+         description = excluded.description,
+         stages_json = excluded.stages_json,
+         is_published = excluded.is_published,
+         sort_order = excluded.sort_order,
+         updated_at = excluded.updated_at`
+    )
+      .bind(
+        body.id.trim(),
+        body.shortName.trim(),
+        (body.name || body.shortName).trim(),
+        (body.enName || '').trim(),
+        Math.max(1, Number(body.totalLessons || 20)),
+        (body.description || '').trim(),
+        JSON.stringify(body.stages ?? []),
+        body.isPublished === false ? 0 : 1,
+        Number(body.sortOrder ?? 100),
+        now
+      )
+      .run();
+
+    return jsonResponse({ ok: true, id: body.id.trim() });
+  }
+
+  const adminBookMatch = /^admin\/books\/([^/]+)$/.exec(subPath);
+  if (adminBookMatch && method === 'DELETE') {
+    const bookId = decodeURIComponent(adminBookMatch[1]);
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM lessons WHERE book_id = ?`).bind(bookId),
+      env.DB.prepare(`DELETE FROM books WHERE id = ?`).bind(bookId),
+    ]);
+    return jsonResponse({ ok: true });
+  }
+
+  const adminBookLessonsMatch = /^admin\/books\/([^/]+)\/lessons$/.exec(subPath);
+  if (adminBookLessonsMatch && method === 'GET') {
+    const bookId = decodeURIComponent(adminBookLessonsMatch[1]);
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM lessons WHERE book_id = ? ORDER BY lesson_id ASC`
+    )
+      .bind(bookId)
+      .all();
+    return jsonResponse({ lessons: results.map(mapLessonRow) });
+  }
+
+  if (subPath === 'admin/lessons' && method === 'POST') {
+    const body = (await request.json()) as {
+      lessons: Array<{
+        bookId: string;
+        id: number;
+        unit: number;
+        title: string;
+        zhTitle: string;
+        grammarFocus?: string[];
+        sentences: unknown[];
+      }>;
+    };
+    const items = Array.isArray(body.lessons) ? body.lessons : [];
+    if (items.length === 0) {
+      return jsonResponse({ error: 'lessons 列表不能为空' }, 400);
+    }
+
+    const now = Date.now();
+    // D1 单批最多 100 条左右，分批写入保证 96 课一键同步稳妥完成
+    const chunkSize = 40;
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const slice = items.slice(i, i + chunkSize);
+      const stmts = slice.map((l) =>
+        env.DB!.prepare(
+          `INSERT INTO lessons (book_id, lesson_id, unit, title, zh_title, grammar_focus_json, sentences_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(book_id, lesson_id) DO UPDATE SET
+             unit = excluded.unit,
+             title = excluded.title,
+             zh_title = excluded.zh_title,
+             grammar_focus_json = excluded.grammar_focus_json,
+             sentences_json = excluded.sentences_json,
+             updated_at = excluded.updated_at`
+        ).bind(
+          l.bookId,
+          l.id,
+          l.unit ?? 1,
+          l.title,
+          l.zhTitle ?? '',
+          JSON.stringify(l.grammarFocus ?? []),
+          JSON.stringify(l.sentences ?? []),
+          now
+        )
+      );
+      await env.DB.batch(stmts);
+    }
+
+    return jsonResponse({ ok: true, count: items.length });
+  }
+
+  const adminSingleLessonMatch = /^admin\/lessons\/([^/]+)\/(\d+)$/.exec(subPath);
+  if (adminSingleLessonMatch && method === 'DELETE') {
+    const bookId = decodeURIComponent(adminSingleLessonMatch[1]);
+    const lessonId = Number(adminSingleLessonMatch[2]);
+    await env.DB.prepare(`DELETE FROM lessons WHERE book_id = ? AND lesson_id = ?`)
+      .bind(bookId, lessonId)
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  // 上传单句/整课音频到 R2 对象存储
+  if (subPath === 'admin/audio' && method === 'POST') {
+    if (!env.AUDIO_BUCKET) {
+      return jsonResponse({ error: 'R2 AUDIO_BUCKET 未绑定' }, 503);
+    }
+    const form = await request.formData();
+    const file = form.get('file');
+    const bookId = String(form.get('bookId') ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const lessonId = String(form.get('lessonId') ?? '1').replace(/[^0-9]/g, '');
+    const sentenceIdx = String(form.get('sentenceIndex') ?? '0').replace(/[^0-9]/g, '');
+
+    if (!(file instanceof File)) {
+      return jsonResponse({ error: '缺少音频文件' }, 400);
+    }
+
+    const ext = file.name.split('.').pop()?.toLowerCase() || 'wav';
+    const key = `${bookId}/l${lessonId}/s${sentenceIdx}-${Date.now()}.${ext}`;
+    const bytes = await file.arrayBuffer();
+    await env.AUDIO_BUCKET.put(key, bytes, {
+      httpMetadata: { contentType: file.type || 'audio/wav' },
+    });
+
+    return jsonResponse({
+      ok: true,
+      key,
+      url: `/api/audio/${encodeURIComponent(key).replace(/%2F/g, '/')}`,
+    });
+  }
+
+  return jsonResponse({ error: 'Not found' }, 404);
+}

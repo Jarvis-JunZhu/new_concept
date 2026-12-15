@@ -1,0 +1,1595 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  X,
+  FileText,
+  FileJson,
+  Mic,
+  Download,
+  Upload,
+  Sparkles,
+  Save,
+  Trash2,
+  CheckCircle2,
+  AlertTriangle,
+  Languages,
+  Loader2,
+  Play,
+  Square,
+  AudioWaveform,
+  Wand2,
+  Merge,
+} from 'lucide-react';
+import type { BookId, BookMeta, LessonData, SentenceItem } from '../types/lesson';
+import { findBookMeta } from '../config/curriculum';
+import {
+  buildLessonFromText,
+  getLessonJsonTemplate,
+  parseLessonJson,
+  splitSentences,
+} from '../utils/lessonImporter';
+import {
+  alignSentencesWithWhisperWords,
+  computeAutoSliceBoundaries,
+  decodeLessonAudioFile,
+  extractFrameEnergies,
+  groupWhisperChunksIntoSentences,
+  sliceSingleSegment,
+  type AudioSliceSegment,
+  type DecodedLessonAudio,
+} from '../utils/audioSlicer';
+import {
+  transcribeWithWhisperWords,
+  type WhisperProgressInfo,
+  type WhisperWordChunk,
+} from '../utils/whisperAligner';
+import {
+  deleteAudioProject,
+  deleteRealAudioBlobs,
+  getAudioProject,
+  getRealAudioUrl,
+  saveAudioProject,
+  setRealAudioBlob,
+} from '../utils/audioCache';
+import { diffSentence } from '../utils/diffEngine';
+import { translateEnSentencesBatch } from '../utils/translator';
+import { adminUploadAudioSlice } from '../utils/cloudApi';
+
+export type WorkbenchInitialMode = 'text' | 'audio' | 'json';
+
+interface ContentWorkbenchModalProps {
+  books: BookMeta[];
+  initialBookId?: BookId;
+  initialLessonId?: number;
+  initialMode?: WorkbenchInitialMode;
+  editingLesson?: LessonData;
+  isCustomLesson?: boolean;
+  /** 若在管理员后台打开，传入密钥即可在保存时自动上传音频切片至云端 R2 */
+  cloudAdminKey?: string;
+  onClose: () => void;
+  onSaveLessons: (lessons: LessonData[]) => void | Promise<void>;
+  onDeleteCustom?: (bookId: BookId, lessonId: number) => void;
+  onAudioChanged?: () => void;
+}
+
+interface EditableAudioRow extends AudioSliceSegment {
+  uid: string;
+  en: string;
+  zh: string;
+  matchedOriginalEn?: string;
+}
+
+function findBestRef(recognizedEn: string, existing: SentenceItem[]): SentenceItem | null {
+  let best: SentenceItem | null = null;
+  let bestScore = 0;
+  for (const s of existing) {
+    // 双向相似度校验：避免“Lesson 1 A private conversation”因包含部分词而误匹配结尾句“It's a private conversation!”
+    const forward = diffSentence(s.en, recognizedEn).accuracy;
+    const backward = diffSentence(recognizedEn, s.en).accuracy;
+    const minAcc = Math.min(forward, backward);
+    const avgAcc = (forward + backward) / 2;
+    if (minAcc >= 65 && avgAcc > bestScore) {
+      bestScore = avgAcc;
+      best = s;
+    }
+  }
+  return best;
+}
+
+export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
+  books,
+  initialBookId,
+  initialLessonId = 1,
+  initialMode = 'text',
+  editingLesson,
+  isCustomLesson = false,
+  cloudAdminKey,
+  onClose,
+  onSaveLessons,
+  onDeleteCustom,
+  onAudioChanged,
+}) => {
+  const isEditing = Boolean(editingLesson);
+  const [mode, setMode] = useState<WorkbenchInitialMode>(initialMode);
+
+  // 共享元信息（文本建课 & 音频建课统一共用）
+  const [bookId, setBookId] = useState<BookId>(
+    editingLesson?.bookId ?? initialBookId ?? books[0]?.id ?? 'nce-2'
+  );
+  const [lessonId, setLessonId] = useState<number>(editingLesson?.id ?? initialLessonId);
+  const [title, setTitle] = useState(editingLesson?.title ?? '');
+  const [zhTitle, setZhTitle] = useState(editingLesson?.zhTitle ?? '');
+
+  // 模式 1：文本编辑状态
+  const [enText, setEnText] = useState(
+    editingLesson ? editingLesson.sentences.map((s) => s.en).join('\n') : ''
+  );
+  const [zhText, setZhText] = useState(
+    editingLesson
+      ? editingLesson.sentences
+          .map((s) => (s.zh === '（未提供对应中文翻译）' ? '' : s.zh))
+          .join('\n')
+      : ''
+  );
+
+  // 模式 2：音频识别校准状态
+  const [uploadedAudioBlob, setUploadedAudioBlob] = useState<Blob | null>(null);
+  const [decoded, setDecoded] = useState<DecodedLessonAudio | null>(null);
+  const [fullAudioUrl, setFullAudioUrl] = useState<string | null>(null);
+  const [whisperChunks, setWhisperChunks] = useState<WhisperWordChunk[]>([]);
+  const [audioFileName, setAudioFileName] = useState('');
+  const [audioRows, setAudioRows] = useState<EditableAudioRow[]>([]);
+  const [audioAlignMode, setAudioAlignMode] = useState<'asr' | 'existing'>('asr');
+  const [isRecognizing, setIsRecognizing] = useState(false);
+  const [isRestoringProject, setIsRestoringProject] = useState(false);
+  const [restoredFromSaved, setRestoredFromSaved] = useState(false);
+  const [whisperProgress, setWhisperProgress] = useState<WhisperProgressInfo | null>(null);
+  const [existingRealCount, setExistingRealCount] = useState(0);
+  const [playingUid, setPlayingUid] = useState<string | null>(null);
+  const [isDraggingAudio, setIsDraggingAudio] = useState(false);
+
+  // 模式 3：JSON 状态
+  const [jsonText, setJsonText] = useState(
+    editingLesson ? JSON.stringify(editingLesson, null, 2) : ''
+  );
+
+  // 通用翻译/保存/错误状态
+  const [isTranslating, setIsTranslating] = useState(false);
+  const [translateProgress, setTranslateProgress] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const audioFileInputRef = useRef<HTMLInputElement>(null);
+  const jsonFileInputRef = useRef<HTMLInputElement>(null);
+  const enTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const jsonTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const segPlayerRef = useRef<HTMLAudioElement | null>(null);
+
+  const currentBookMeta = findBookMeta(books, bookId);
+  const maxLessons = currentBookMeta.totalLessons;
+
+  const stopSegPreview = () => {
+    if (segPlayerRef.current) {
+      segPlayerRef.current.pause();
+      segPlayerRef.current = null;
+    }
+    setPlayingUid(null);
+  };
+
+  useEffect(() => {
+    if (editingLesson && editingLesson.sentences.length > 0) {
+      void Promise.all(editingLesson.sentences.map((s) => getRealAudioUrl(s.en))).then((urls) => {
+        setExistingRealCount(urls.filter(Boolean).length);
+      });
+    }
+    return () => {
+      stopSegPreview();
+      audioRows.forEach((r) => URL.revokeObjectURL(r.url));
+      if (fullAudioUrl) URL.revokeObjectURL(fullAudioUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 自动恢复本课上次保存过的音频识别工程（含原音频、波形、词级时间戳与每句裁剪结果），再次打开即可继续精修
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSavedProject = async () => {
+      setIsRestoringProject(true);
+      setRestoredFromSaved(false);
+      try {
+        const saved = await getAudioProject(bookId, lessonId);
+        if (cancelled) return;
+        if (!saved) {
+          return;
+        }
+        const data = await decodeLessonAudioFile(saved.audioBlob);
+        if (cancelled) return;
+
+        const restoredUrl = URL.createObjectURL(saved.audioBlob);
+        setUploadedAudioBlob(saved.audioBlob);
+        setAudioFileName(saved.fileName);
+        setFullAudioUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return restoredUrl;
+        });
+        setDecoded(data);
+        setWhisperChunks(saved.whisperChunks ?? []);
+        setAudioAlignMode(saved.alignMode ?? 'asr');
+
+        const restoredRows: EditableAudioRow[] = saved.rows.map((r, idx) => {
+          const seg = sliceSingleSegment(data, idx, r.startSec, r.endSec);
+          return {
+            ...seg,
+            uid: `saved-${idx}-${Date.now()}`,
+            en: r.en,
+            zh: r.zh,
+            matchedOriginalEn: r.matchedOriginalEn,
+          };
+        });
+        replaceAudioRows(restoredRows);
+        setRestoredFromSaved(true);
+      } catch {
+        // 忽略恢复失败，用户可随时重新上传
+      } finally {
+        if (!cancelled) setIsRestoringProject(false);
+      }
+    };
+
+    void restoreSavedProject();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookId, lessonId]);
+
+  useEffect(() => {
+    window.setTimeout(() => {
+      if (mode === 'text') {
+        if (isEditing) enTextareaRef.current?.focus();
+        else titleInputRef.current?.focus();
+      } else if (mode === 'json') {
+        jsonTextareaRef.current?.focus();
+      }
+    }, 30);
+  }, [mode, isEditing]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const previewEnSentences = useMemo(
+    () => (enText.trim() ? splitSentences(enText, false) : []),
+    [enText]
+  );
+  const previewZhSentences = useMemo(
+    () => (zhText.trim() ? splitSentences(zhText, true) : []),
+    [zhText]
+  );
+  const isTextAligned =
+    previewEnSentences.length > 0 &&
+    (previewZhSentences.length === 0 || previewEnSentences.length === previewZhSentences.length);
+
+  const jsonPreview = useMemo(() => {
+    if (!jsonText.trim()) return { lessons: [] as LessonData[], parseError: null as string | null };
+    try {
+      const parsed = parseLessonJson(jsonText, bookId, books);
+      return { lessons: parsed, parseError: null };
+    } catch (err) {
+      return {
+        lessons: [] as LessonData[],
+        parseError: err instanceof Error ? err.message : 'JSON 格式有误',
+      };
+    }
+  }, [jsonText, bookId, books]);
+
+  const replaceAudioRows = (next: EditableAudioRow[]) => {
+    stopSegPreview();
+    setAudioRows((prev) => {
+      prev.forEach((r) => URL.revokeObjectURL(r.url));
+      return next;
+    });
+  };
+
+  const referenceSentences = useMemo<SentenceItem[]>(() => {
+    if (editingLesson && editingLesson.sentences.length > 0) return editingLesson.sentences;
+    if (previewEnSentences.length > 0) {
+      return previewEnSentences.map((en, i) => ({
+        id: `tmp-${i}`,
+        en,
+        zh: previewZhSentences[i] ?? '',
+      }));
+    }
+    return [];
+  }, [editingLesson, previewEnSentences, previewZhSentences]);
+
+  const buildRowsFromAsr = (data: DecodedLessonAudio, chunks: WhisperWordChunk[]) => {
+    setAudioAlignMode('asr');
+    const grouped = groupWhisperChunksIntoSentences(chunks, data.durationSec);
+    const next: EditableAudioRow[] = grouped.map((g, idx) => {
+      const seg = sliceSingleSegment(data, idx, g.startSec, g.endSec);
+      const ref = findBestRef(g.en, referenceSentences);
+      return {
+        ...seg,
+        uid: `asr-${idx}-${Date.now()}`,
+        en: g.en,
+        zh: ref?.zh && ref.zh !== '（未提供对应中文翻译）' ? ref.zh : '',
+        matchedOriginalEn: ref?.en,
+      };
+    });
+    replaceAudioRows(next);
+  };
+
+  const buildRowsFromExisting = (data: DecodedLessonAudio, chunks: WhisperWordChunk[]) => {
+    if (referenceSentences.length === 0) return;
+    setAudioAlignMode('existing');
+    const aligned = alignSentencesWithWhisperWords(
+      referenceSentences.map((s) => s.en),
+      chunks,
+      data.durationSec
+    );
+    const next: EditableAudioRow[] = aligned.map((b, idx) => {
+      const seg = sliceSingleSegment(data, idx, b.startSec, b.endSec);
+      return {
+        ...seg,
+        uid: `ex-${idx}-${Date.now()}`,
+        en: referenceSentences[idx]?.en ?? '',
+        zh: referenceSentences[idx]?.zh ?? '',
+      };
+    });
+    replaceAudioRows(next);
+  };
+
+  const handleUploadAudioFile = async (file: File) => {
+    setError(null);
+    setRestoredFromSaved(false);
+    setUploadedAudioBlob(file);
+    setAudioFileName(file.name);
+    if (!title.trim()) {
+      setTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+    if (fullAudioUrl) URL.revokeObjectURL(fullAudioUrl);
+    setFullAudioUrl(URL.createObjectURL(file));
+
+    setIsRecognizing(true);
+    setWhisperProgress({
+      stage: 'loading',
+      progress: 2,
+      detail: '正在解码音频波形...',
+    });
+
+    try {
+      const data = await decodeLessonAudioFile(file);
+      setDecoded(data);
+      const { chunks } = await transcribeWithWhisperWords(
+        data.mono,
+        data.sampleRate,
+        (info) => setWhisperProgress(info)
+      );
+      setWhisperChunks(chunks);
+      buildRowsFromAsr(data, chunks);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (/fetch|network|timeout/i.test(rawMsg)) {
+        setError(
+          'Whisper AI 模型下载失败（网络拉取受阻）。请检查网络或切换 Wi-Fi 后重试；若已有本课课文，可直接点击下方「离线静音谷切分对齐」免模型切分！'
+        );
+      } else {
+        setError(rawMsg || '音频解码或识别失败，请检查音频格式');
+      }
+    } finally {
+      setIsRecognizing(false);
+      setWhisperProgress(null);
+    }
+  };
+
+  /** 纯离线静音谷兜底切分：无需下载 Whisper 模型，直接按能量静音谷对齐已有课文 */
+  const handleOfflineSilenceSlice = () => {
+    if (!decoded || referenceSentences.length === 0) return;
+    setError(null);
+    setAudioAlignMode('existing');
+    const energies = extractFrameEnergies(decoded.mono, decoded.sampleRate, 0.02);
+    const bounds = computeAutoSliceBoundaries(
+      energies,
+      0.02,
+      decoded.durationSec,
+      referenceSentences.map((s) => s.en),
+      0
+    );
+    const next: EditableAudioRow[] = bounds.map((b, idx) => {
+      const seg = sliceSingleSegment(decoded, idx, b.startSec, b.endSec);
+      return {
+        ...seg,
+        uid: `vad-${idx}-${Date.now()}`,
+        en: referenceSentences[idx]?.en ?? '',
+        zh: referenceSentences[idx]?.zh ?? '',
+      };
+    });
+    replaceAudioRows(next);
+  };
+
+  /** 将当前音频句与上一句无缝合并（文字拼接 + 音频时间合并重新裁剪） */
+  const handleMergeAudioRowUp = (idx: number) => {
+    if (!decoded || idx <= 0) return;
+    stopSegPreview();
+    setAudioRows((prev) => {
+      const upper = prev[idx - 1];
+      const curr = prev[idx];
+      if (!upper || !curr) return prev;
+
+      URL.revokeObjectURL(upper.url);
+      URL.revokeObjectURL(curr.url);
+
+      const mergedSeg = sliceSingleSegment(decoded, idx - 1, upper.startSec, curr.endSec);
+      const mergedRow: EditableAudioRow = {
+        ...mergedSeg,
+        uid: upper.uid,
+        en: `${upper.en.trim()} ${curr.en.trim()}`.trim(),
+        zh: `${upper.zh.trim()}${curr.zh.trim()}`.trim(),
+        matchedOriginalEn: upper.matchedOriginalEn,
+      };
+      return [...prev.slice(0, idx - 1), mergedRow, ...prev.slice(idx + 1)];
+    });
+  };
+
+  const handleAdjustAudioBoundary = (uid: string, field: 'startSec' | 'endSec', delta: number) => {
+    if (!decoded) return;
+    stopSegPreview();
+    setAudioRows((prev) =>
+      prev.map((row, idx) => {
+        if (row.uid !== uid) return row;
+        URL.revokeObjectURL(row.url);
+        const nextStart =
+          field === 'startSec'
+            ? Math.max(0, Math.min(row.endSec - 0.15, row.startSec + delta))
+            : row.startSec;
+        const nextEnd =
+          field === 'endSec'
+            ? Math.min(decoded.durationSec, Math.max(row.startSec + 0.15, row.endSec + delta))
+            : row.endSec;
+        return { ...row, ...sliceSingleSegment(decoded, idx, nextStart, nextEnd) };
+      })
+    );
+  };
+
+  const handlePlayAudioRow = (row: EditableAudioRow) => {
+    if (playingUid === row.uid) {
+      stopSegPreview();
+      return;
+    }
+    stopSegPreview();
+    const audio = new Audio(row.url);
+    segPlayerRef.current = audio;
+    setPlayingUid(row.uid);
+    audio.onended = () => setPlayingUid(null);
+    audio.onerror = () => setPlayingUid(null);
+    void audio.play().catch(() => setPlayingUid(null));
+  };
+
+  /** 一键自动翻译（文本模式） */
+  const handleAutoTranslateTextMode = async () => {
+    if (previewEnSentences.length === 0 || isTranslating) return;
+    setError(null);
+    setIsTranslating(true);
+    setTranslateProgress(`准备翻译 ${previewEnSentences.length} 句...`);
+    try {
+      const translated = await translateEnSentencesBatch(previewEnSentences, (done, total) => {
+        setTranslateProgress(`翻译中 (${done}/${total})...`);
+      });
+      setZhText(translated.join('\n'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '自动翻译失败，请检查网络连接');
+    } finally {
+      setIsTranslating(false);
+      setTranslateProgress('');
+    }
+  };
+
+  /** 一键自动翻译（音频识别模式） */
+  const handleAutoTranslateAudioMode = async () => {
+    if (audioRows.length === 0 || isTranslating) return;
+    setError(null);
+    setIsTranslating(true);
+    const hasMissing = audioRows.some((r) => !r.zh.trim());
+    const targetIndices = audioRows
+      .map((r, i) => ({ r, i }))
+      .filter(({ r }) => (!hasMissing ? true : !r.zh.trim()))
+      .map(({ i }) => i);
+
+    setTranslateProgress(`准备翻译 ${targetIndices.length} 句...`);
+    try {
+      await translateEnSentencesBatch(
+        targetIndices.map((i) => audioRows[i].en),
+        (done, total, batchIdx, zh) => {
+          const rowIdx = targetIndices[batchIdx];
+          setTranslateProgress(`翻译中 (${done}/${total})...`);
+          setAudioRows((prev) =>
+            prev.map((row, idx) => (idx === rowIdx ? { ...row, zh } : row))
+          );
+        }
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '自动翻译失败，请检查网络连接');
+    } finally {
+      setIsTranslating(false);
+      setTranslateProgress('');
+    }
+  };
+
+  /** 提交保存：文本模式 */
+  const handleSubmitText = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setIsSaving(true);
+    try {
+      const lesson = buildLessonFromText({
+        bookId,
+        id: lessonId,
+        title,
+        zhTitle,
+        enText,
+        zhText,
+        books,
+      });
+      await onSaveLessons([lesson]);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '文本解析或保存失败');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  /** 提交保存：音频识别建课/更新模式（同步保存校准文本 + 真人单句语音 / 云端 R2） */
+  const handleSubmitAudio = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validRows = audioRows.filter((r) => r.en.trim().length > 0);
+    if (validRows.length === 0) {
+      setError('请先上传音频并等待识别出至少一句有效英文');
+      return;
+    }
+
+    stopSegPreview();
+    setIsSaving(true);
+    setError(null);
+    try {
+      const stage =
+        currentBookMeta.stages.find((s) => lessonId >= s.range[0] && lessonId <= s.range[1]) ??
+        currentBookMeta.stages[0];
+
+      const sentences: SentenceItem[] = [];
+      for (let i = 0; i < validRows.length; i++) {
+        const r = validRows[i];
+        const en = r.en.trim();
+        await setRealAudioBlob(en, r.blob);
+        let audioUrl: string | undefined;
+        if (cloudAdminKey) {
+          audioUrl = await adminUploadAudioSlice(cloudAdminKey, r.blob, bookId, lessonId, i + 1);
+        }
+        sentences.push({
+          id: `${bookId}-l${lessonId}-s${i + 1}`,
+          en,
+          zh: r.zh.trim() || '（未提供对应中文翻译）',
+          ...(audioUrl ? { audioUrl } : {}),
+        });
+      }
+
+      // 同步持久化完整音频识别工程，方便下次打开继续调整边界/合并/文案
+      if (uploadedAudioBlob) {
+        await saveAudioProject({
+          bookId,
+          lessonId,
+          fileName: audioFileName || `lesson-${lessonId}.audio`,
+          alignMode: audioAlignMode,
+          audioBlob: uploadedAudioBlob,
+          whisperChunks,
+          rows: validRows.map((r) => ({
+            en: r.en.trim(),
+            zh: r.zh.trim(),
+            startSec: r.startSec,
+            endSec: r.endSec,
+            matchedOriginalEn: r.matchedOriginalEn,
+          })),
+          updatedAt: Date.now(),
+        });
+      }
+
+      const lesson: LessonData = {
+        bookId,
+        id: lessonId,
+        unit: stage?.unit ?? 1,
+        title: title.trim() || `Lesson ${lessonId}`,
+        zhTitle: zhTitle.trim() || `第 ${lessonId} 课`,
+        grammarFocus: editingLesson?.grammarFocus ?? ['真人原声', '精听训练'],
+        isPlayable: true,
+        sentences,
+        grammarClozes: editingLesson?.grammarClozes ?? [],
+        syntaxOrders: editingLesson?.syntaxOrders ?? [],
+      };
+
+      await onSaveLessons([lesson]);
+      onAudioChanged?.();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存真人语音与课文失败');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  /** 提交保存：JSON 批量模式 */
+  const handleSubmitJson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setIsSaving(true);
+    try {
+      const lessons = parseLessonJson(jsonText, bookId, books);
+      await onSaveLessons(lessons);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'JSON 解析或保存失败');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleClearRealAudio = async () => {
+    if (!editingLesson) return;
+    if (!window.confirm('确定清除本课已导入的真人语音，恢复自动 Kokoro AI 文本转语音吗？')) return;
+    await deleteRealAudioBlobs(editingLesson.sentences.map((s) => s.en));
+    await deleteAudioProject(bookId, lessonId);
+    setExistingRealCount(0);
+    setUploadedAudioBlob(null);
+    setDecoded(null);
+    setWhisperChunks([]);
+    setAudioFileName('');
+    setRestoredFromSaved(false);
+    replaceAudioRows([]);
+    setFullAudioUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    onAudioChanged?.();
+  };
+
+  const hasMatchedOriginals = audioRows.some(
+    (r) => r.matchedOriginalEn && r.matchedOriginalEn !== r.en
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-md p-0 sm:p-5"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-6xl h-[100dvh] sm:h-[90vh] rounded-none sm:rounded-3xl border-0 sm:border shadow-2xl overflow-hidden flex flex-col pt-safe pb-safe"
+        style={{
+          backgroundColor: 'var(--bg-secondary)',
+          borderColor: 'var(--border-strong)',
+          color: 'var(--text-primary)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 顶部栏：统一三模式切换 */}
+        <div
+          className="px-4 sm:px-6 py-3 sm:py-4 border-b flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0"
+          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+        >
+          <div>
+            <h2 className="font-bold text-base sm:text-lg leading-tight">
+              {isEditing
+                ? `课程内容与音频工作台 · ${currentBookMeta.shortName} L${lessonId}`
+                : '新建 / 导入课程工作台'}
+            </h2>
+            <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+              支持纯文本建课（自动 AI 配音 + 一键翻译）或上传真人音频（自动识别文字 + 人工校准合并 + 音画同步）
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 w-full sm:w-auto justify-between sm:justify-end">
+            <div
+              className="inline-flex p-1 rounded-xl border gap-1 overflow-x-auto no-scrollbar"
+              style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+            >
+              {(
+                [
+                  { id: 'text', label: '文本编辑', icon: <FileText className="w-3.5 h-3.5 shrink-0" /> },
+                  { id: 'audio', label: '音频识别', icon: <Mic className="w-3.5 h-3.5 shrink-0" /> },
+                  { id: 'json', label: 'JSON 批量', icon: <FileJson className="w-3.5 h-3.5 shrink-0" /> },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setMode(t.id);
+                    setError(null);
+                  }}
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition ${
+                    mode === t.id ? 'text-white' : ''
+                  }`}
+                  style={
+                    mode === t.id
+                      ? { backgroundColor: 'var(--accent)' }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  {t.icon}
+                  <span>{t.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <button
+              onClick={onClose}
+              className="p-2 rounded-xl border hover:opacity-80 cursor-pointer shrink-0"
+              style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* 共享元信息条（文本模式和音频模式都直接填写教材、课号与标题） */}
+        {mode !== 'json' && (
+          <div
+            className="px-6 py-3 border-b grid grid-cols-2 sm:grid-cols-12 gap-3 shrink-0"
+            style={{ borderColor: 'var(--border-color)' }}
+          >
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>
+                所属教材
+              </label>
+              <select
+                value={bookId}
+                onChange={(e) => {
+                  setBookId(e.target.value);
+                  if (!isEditing) setLessonId(1);
+                }}
+                className="w-full px-3 py-2 rounded-xl border text-xs font-medium outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-card)',
+                  borderColor: 'var(--border-color)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {books.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.shortName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>
+                课号 (1–{maxLessons})
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={maxLessons}
+                value={lessonId}
+                onChange={(e) =>
+                  setLessonId(Math.max(1, Math.min(maxLessons, Number(e.target.value))))
+                }
+                className="w-full px-3 py-2 rounded-xl border text-xs font-mono-code outline-none"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+              />
+            </div>
+
+            <div className="col-span-2 sm:col-span-4">
+              <label className="block text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>
+                英文标题
+              </label>
+              <input
+                ref={titleInputRef}
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="如 A private conversation"
+                className="w-full px-3 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-sky-400/40"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+              />
+            </div>
+
+            <div className="col-span-2 sm:col-span-4">
+              <label className="block text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>
+                中文标题
+              </label>
+              <input
+                type="text"
+                value={zhTitle}
+                onChange={(e) => setZhTitle(e.target.value)}
+                placeholder="如 私人谈话"
+                className="w-full px-3 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-sky-400/40"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+              />
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="px-6 py-2.5 bg-rose-500/15 border-b border-rose-500/30 text-rose-400 text-xs shrink-0">
+            {error}
+          </div>
+        )}
+
+        {/* ==================== 模式 1：文本建课与双栏精修 ==================== */}
+        {mode === 'text' && (
+          <form onSubmit={handleSubmitText} className="flex-1 flex flex-col min-h-0">
+            <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-y-auto lg:overflow-hidden">
+              <div
+                className="lg:col-span-6 p-4 sm:p-5 flex flex-col gap-4 border-b lg:border-b-0 lg:border-r min-h-0 lg:overflow-y-auto"
+                style={{ borderColor: 'var(--border-color)' }}
+              >
+                <div className="flex-1 flex flex-col min-h-48">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      英文正文（自动按句号/问号/感叹号断句）
+                    </label>
+                    <span className="text-[11px] font-mono-code text-sky-400">
+                      已识别 {previewEnSentences.length} 句
+                    </span>
+                  </div>
+                  <textarea
+                    ref={enTextareaRef}
+                    required
+                    value={enText}
+                    onChange={(e) => setEnText(e.target.value)}
+                    placeholder="直接贴入整篇英文课文，未上传真人音频时将自动使用 Kokoro-82M AI 朗读..."
+                    className="flex-1 w-full p-4 rounded-2xl border font-mono-code text-sm leading-relaxed outline-none focus:ring-2 focus:ring-sky-400/50 resize-none"
+                    style={{
+                      backgroundColor: 'var(--bg-card)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+
+                <div className="flex-1 flex flex-col min-h-40">
+                  <div className="flex items-center justify-between mb-1.5 gap-2">
+                    <label className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      中文翻译（支持一键自动翻译）
+                    </label>
+                    <button
+                      type="button"
+                      disabled={previewEnSentences.length === 0 || isTranslating}
+                      onClick={() => void handleAutoTranslateTextMode()}
+                      className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold text-emerald-400 flex items-center gap-1 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-40"
+                      style={{ borderColor: 'rgba(16,185,129,0.4)' }}
+                    >
+                      {isTranslating ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Languages className="w-3 h-3" />
+                      )}
+                      <span>{isTranslating ? translateProgress : '一键自动翻译中文'}</span>
+                    </button>
+                  </div>
+                  <textarea
+                    value={zhText}
+                    onChange={(e) => setZhText(e.target.value)}
+                    placeholder="可点击上方「一键自动翻译中文」，或手动粘贴中文翻译..."
+                    className="flex-1 w-full p-4 rounded-2xl border text-sm leading-relaxed outline-none focus:ring-2 focus:ring-sky-400/50 resize-none"
+                    style={{
+                      backgroundColor: 'var(--bg-card)',
+                      borderColor: 'var(--border-color)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* 右栏：实时逐句对齐预览 */}
+              <div
+                className="lg:col-span-6 p-5 flex flex-col min-h-0"
+                style={{ backgroundColor: 'color-mix(in srgb, var(--bg-primary) 50%, transparent)' }}
+              >
+                <div className="flex items-center justify-between gap-2 mb-3 shrink-0">
+                  <div className="text-xs font-bold">实时断句与中英对齐预览</div>
+                  {previewEnSentences.length > 0 && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                        isTextAligned
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-amber-500/15 text-amber-400'
+                      }`}
+                    >
+                      {isTextAligned ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>
+                            {previewZhSentences.length === 0
+                              ? `已切分 ${previewEnSentences.length} 句`
+                              : `${previewEnSentences.length} 句完美对齐`}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>
+                            英 {previewEnSentences.length} / 中 {previewZhSentences.length} 偏差
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                  {previewEnSentences.length === 0 ? (
+                    <div
+                      className="h-full rounded-2xl border border-dashed flex flex-col items-center justify-center text-center p-6 text-xs space-y-1.5"
+                      style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+                    >
+                      <FileText className="w-7 h-7 opacity-40" />
+                      <div>在左侧粘贴英文正文，右侧实时预览逐句切分结果</div>
+                      <div>若手里有真人 MP3，可直接切到顶部「音频识别建课」</div>
+                    </div>
+                  ) : (
+                    previewEnSentences.map((s, idx) => (
+                      <div
+                        key={idx}
+                        className="p-3 rounded-2xl border flex items-start gap-2.5"
+                        style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+                      >
+                        <span className="text-[11px] font-mono-code font-bold text-sky-400 mt-0.5 shrink-0">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="text-sm font-medium leading-relaxed">{s}</div>
+                          {previewZhSentences[idx] && (
+                            <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                              {previewZhSentences[idx]}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div
+              className="px-6 py-4 border-t flex items-center justify-between gap-3 shrink-0"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+            >
+              <div className="flex items-center gap-3">
+                {isEditing && isCustomLesson && onDeleteCustom && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm('确定要删除/重置这篇自定义文章吗？')) {
+                        onDeleteCustom(bookId, lessonId);
+                        onClose();
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl border text-xs font-medium text-rose-400 flex items-center gap-1.5 cursor-pointer hover:bg-rose-500/10"
+                    style={{ borderColor: 'rgba(244,63,94,0.35)' }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>删除/重置</span>
+                  </button>
+                )}
+                <span className="hidden sm:inline text-xs" style={{ color: 'var(--text-muted)' }}>
+                  未上传真人音频时，保存后自动走 Kokoro-82M 语音朗读
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2.5 rounded-xl border text-sm cursor-pointer"
+                  style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="px-6 py-2.5 rounded-xl text-sm font-bold text-white flex items-center gap-1.5 cursor-pointer shadow-md"
+                  style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
+                >
+                  {isEditing ? <Save className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+                  <span>
+                    {isEditing ? '保存文章修改' : `保存并解锁 ${currentBookMeta.shortName} L${lessonId}`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* ==================== 模式 2：上传音频自动识别文字 + 人工校准 + 自动翻译 ==================== */}
+        {mode === 'audio' && (
+          <form onSubmit={handleSubmitAudio} className="flex-1 flex flex-col min-h-0">
+            <div className="flex-1 overflow-y-auto p-6 space-y-4">
+              {/* 操作工具条 */}
+              <div
+                className="p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+              >
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isRecognizing}
+                    onClick={() => audioFileInputRef.current?.click()}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50"
+                    style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span>{decoded ? '更换音频文件' : '选择或拖入音频 (MP3 / WAV / M4A)'}</span>
+                  </button>
+                  <input
+                    ref={audioFileInputRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleUploadAudioFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  {audioFileName && (
+                    <span className="text-xs font-mono-code text-sky-400">
+                      {audioFileName} {decoded ? `(${decoded.durationSec.toFixed(1)}s)` : ''}
+                    </span>
+                  )}
+
+                  {isRestoringProject && (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-sky-400">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      正在恢复上次保存的音频与识别结果...
+                    </span>
+                  )}
+
+                  {restoredFromSaved && !isRestoringProject && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      已恢复上次保存的识别工程，可直接继续调整
+                    </span>
+                  )}
+
+                  {existingRealCount > 0 && !restoredFromSaved && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      当前已绑定 {existingRealCount} 句真人语音
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {decoded && whisperChunks.length > 0 && !isRecognizing && (
+                    <>
+                      <div
+                        className="inline-flex p-0.5 rounded-xl border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => buildRowsFromAsr(decoded, whisperChunks)}
+                          className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
+                            audioAlignMode === 'asr' ? 'text-white' : ''
+                          }`}
+                          style={
+                            audioAlignMode === 'asr'
+                              ? { backgroundColor: 'var(--accent)' }
+                              : { color: 'var(--text-secondary)' }
+                          }
+                        >
+                          音频自然识别 (音画100%同步)
+                        </button>
+                        {referenceSentences.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => buildRowsFromExisting(decoded, whisperChunks)}
+                            className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
+                              audioAlignMode === 'existing' ? 'text-white' : ''
+                            }`}
+                            style={
+                              audioAlignMode === 'existing'
+                                ? { backgroundColor: 'var(--accent)' }
+                                : { color: 'var(--text-secondary)' }
+                            }
+                          >
+                            对齐已有课文
+                          </button>
+                        )}
+                      </div>
+
+                      {hasMatchedOriginals && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAudioRows((prev) =>
+                              prev.map((r) =>
+                                r.matchedOriginalEn ? { ...r, en: r.matchedOriginalEn } : r
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded-xl border text-xs font-semibold text-amber-400 flex items-center gap-1 cursor-pointer hover:bg-amber-500/10"
+                          style={{ borderColor: 'rgba(245,158,11,0.4)' }}
+                        >
+                          <Wand2 className="w-3.5 h-3.5" />
+                          <span>套用原课文校准</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isTranslating || audioRows.length === 0}
+                        onClick={() => void handleAutoTranslateAudioMode()}
+                        className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-emerald-400 flex items-center gap-1 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-50"
+                        style={{ borderColor: 'rgba(16,185,129,0.4)' }}
+                      >
+                        {isTranslating ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Languages className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isTranslating ? translateProgress : '一键自动翻译中文'}</span>
+                      </button>
+                    </>
+                  )}
+
+                  {existingRealCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearRealAudio()}
+                      className="px-2.5 py-1.5 rounded-xl border text-xs text-rose-400 flex items-center gap-1 cursor-pointer"
+                      style={{ borderColor: 'rgba(244,63,94,0.35)' }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>清除真人语音</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isRecognizing ? (
+                <div
+                  className="p-12 rounded-2xl border flex flex-col items-center justify-center gap-4 text-center"
+                  style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+                >
+                  <Loader2 className="w-9 h-9 text-sky-400 animate-spin" />
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold text-sky-400">
+                      {whisperProgress?.detail ?? '正在用本地 Whisper 识别音频文字与精确时间轴...'}
+                    </div>
+                    <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      识别完成后可自由修改每句英文/中文、合并断句、删除开头旁白并一键翻译
+                    </div>
+                  </div>
+                  {whisperProgress && (
+                    <div className="w-full max-w-md space-y-1">
+                      <div className="h-2 rounded-full bg-slate-700/60 overflow-hidden">
+                        <div
+                          className={`h-full bg-sky-400 transition-all duration-300 ${
+                            whisperProgress.stage === 'transcribing' ? 'animate-pulse' : ''
+                          }`}
+                          style={{ width: `${whisperProgress.progress}%` }}
+                        />
+                      </div>
+                      <div className="text-xs font-mono-code text-sky-400">
+                        {whisperProgress.stage === 'transcribing'
+                          ? '正在听音转写每一句...'
+                          : `${whisperProgress.progress}%`}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : decoded && audioRows.length > 0 ? (
+                <>
+                  {/* 整篇波形与原音试听 */}
+                  <div
+                    className="p-4 rounded-2xl border space-y-3"
+                    style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="flex items-center gap-2 font-semibold">
+                        <AudioWaveform className="w-4 h-4 text-sky-400" />
+                        已识别 {audioRows.length} 句 · 可合并相邻句、删旁白、人工精修文字与起止时间
+                      </span>
+                      {fullAudioUrl && (
+                        <audio controls src={fullAudioUrl} className="h-8 max-w-xs" />
+                      )}
+                    </div>
+                    <div className="relative h-12 flex items-center gap-[2px] px-1 rounded-xl bg-slate-900/40 overflow-hidden">
+                      {decoded.waveformPeaks.map((p, idx) => (
+                        <span
+                          key={idx}
+                          className="flex-1 rounded-full bg-sky-400/55"
+                          style={{ height: `${Math.round(p * 100)}%` }}
+                        />
+                      ))}
+                      {audioRows.map((r) => (
+                        <span
+                          key={r.uid}
+                          className="absolute top-0 bottom-0 w-[1.5px] bg-emerald-400/90 pointer-events-none"
+                          style={{ left: `${(r.startSec / decoded.durationSec) * 100}%` }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 逐句校准卡片 */}
+                  <div className="space-y-2.5">
+                    {audioRows.map((row, idx) => {
+                      const isPlayingThis = playingUid === row.uid;
+                      return (
+                        <div
+                          key={row.uid}
+                          className="p-3.5 rounded-2xl border space-y-2.5"
+                          style={{
+                            backgroundColor: 'var(--bg-card)',
+                            borderColor: isPlayingThis ? 'var(--accent)' : 'var(--border-color)',
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono-code font-bold text-sky-400">
+                                #{String(idx + 1).padStart(2, '0')}
+                              </span>
+                              <span className="font-mono-code" style={{ color: 'var(--text-muted)' }}>
+                                {row.startSec.toFixed(2)}s → {row.endSec.toFixed(2)}s (
+                                {(row.endSec - row.startSec).toFixed(2)}s)
+                              </span>
+                              {row.matchedOriginalEn && row.matchedOriginalEn !== row.en && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAudioRows((prev) =>
+                                      prev.map((r) =>
+                                        r.uid === row.uid
+                                          ? { ...r, en: row.matchedOriginalEn! }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 cursor-pointer hover:bg-amber-500/25"
+                                >
+                                  校对为原课文拼写
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {idx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMergeAudioRowUp(idx)}
+                                  className="px-2 py-1 rounded-lg border text-purple-400 flex items-center gap-1 cursor-pointer hover:bg-purple-500/10"
+                                  style={{ borderColor: 'rgba(168,85,247,0.35)' }}
+                                  title="把这句的文字和音频无缝合并到上一句"
+                                >
+                                  <Merge className="w-3 h-3" />
+                                  <span>并入上句</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustAudioBoundary(row.uid, 'startSec', -0.2)}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                起-0.2
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustAudioBoundary(row.uid, 'startSec', 0.2)}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                起+0.2
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustAudioBoundary(row.uid, 'endSec', -0.2)}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                终-0.2
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustAudioBoundary(row.uid, 'endSec', 0.2)}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                终+0.2
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePlayAudioRow(row)}
+                                className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1 cursor-pointer ${
+                                  isPlayingThis ? 'bg-sky-500 text-white' : 'bg-sky-500/15 text-sky-400'
+                                }`}
+                              >
+                                {isPlayingThis ? (
+                                  <Square className="w-3 h-3 fill-current" />
+                                ) : (
+                                  <Play className="w-3 h-3 fill-current" />
+                                )}
+                                <span>{isPlayingThis ? '停' : '试听'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  stopSegPreview();
+                                  setAudioRows((prev) => {
+                                    const t = prev.find((r) => r.uid === row.uid);
+                                    if (t) URL.revokeObjectURL(t.url);
+                                    return prev.filter((r) => r.uid !== row.uid);
+                                  });
+                                }}
+                                className="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                                title="删除此句（如删除开头旁白）"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                            <input
+                              type="text"
+                              value={row.en}
+                              onChange={(e) =>
+                                setAudioRows((prev) =>
+                                  prev.map((r) =>
+                                    r.uid === row.uid ? { ...r, en: e.target.value } : r
+                                  )
+                                )
+                              }
+                              placeholder="英文句子（可直接修改校准）"
+                              className="w-full px-3 py-2 rounded-xl border font-mono-code text-sm outline-none focus:ring-2 focus:ring-sky-400/50"
+                              style={{
+                                backgroundColor: 'var(--bg-secondary)',
+                                borderColor: 'var(--border-color)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                            <input
+                              type="text"
+                              value={row.zh}
+                              onChange={(e) =>
+                                setAudioRows((prev) =>
+                                  prev.map((r) =>
+                                    r.uid === row.uid ? { ...r, zh: e.target.value } : r
+                                  )
+                                )
+                              }
+                              placeholder="中文翻译（点击「一键自动翻译中文」或手动填写）"
+                              className="w-full px-3 py-2 rounded-xl border text-sm outline-none focus:ring-2 focus:ring-emerald-400/50"
+                              style={{
+                                backgroundColor: 'var(--bg-secondary)',
+                                borderColor: 'var(--border-color)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingAudio(true);
+                  }}
+                  onDragLeave={() => setIsDraggingAudio(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDraggingAudio(false);
+                    const f = e.dataTransfer.files?.[0];
+                    if (f) void handleUploadAudioFile(f);
+                  }}
+                  onClick={() => audioFileInputRef.current?.click()}
+                  className={`p-14 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center text-center gap-3 cursor-pointer transition ${
+                    isDraggingAudio ? 'border-sky-400 bg-sky-500/10' : 'hover:border-sky-400/60'
+                  }`}
+                  style={{ borderColor: isDraggingAudio ? undefined : 'var(--border-strong)', color: 'var(--text-muted)' }}
+                >
+                  <Mic className="w-10 h-10 text-sky-400 opacity-80" />
+                  <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    拖拽或点击上传整篇英语音频（MP3 / WAV / M4A / OGG）
+                  </div>
+                  <p className="text-xs max-w-lg leading-relaxed">
+                    本地 <strong>Whisper AI</strong> 将直接听音转写出每一句英文与精确时间戳；支持直接<strong>修改识别文字、合并相邻句、删除开头旁白、一键自动翻译中文</strong>，保存后一次性建好课文并绑定真人原声！
+                  </p>
+                  {decoded && referenceSentences.length > 0 && !isRecognizing && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOfflineSilenceSlice();
+                      }}
+                      className="mt-2 px-4 py-2 rounded-xl border text-xs font-semibold text-emerald-400 bg-emerald-500/10 cursor-pointer hover:bg-emerald-500/20 transition"
+                      style={{ borderColor: 'rgba(16,185,129,0.45)' }}
+                    >
+                      离线静音谷切分对齐已有 {referenceSentences.length} 句课文（免下载模型）
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div
+              className="px-4 sm:px-6 py-3 sm:py-4 border-t flex items-center justify-between gap-2.5 shrink-0"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+            >
+              <span className="hidden sm:inline text-xs" style={{ color: 'var(--text-muted)' }}>
+                保存将同时写入校准后的课文文本，并绑定这 {audioRows.length} 句真人音频
+              </span>
+              <div className="flex items-center justify-end gap-2.5 w-full sm:w-auto">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2.5 rounded-xl border text-sm whitespace-nowrap shrink-0 cursor-pointer"
+                  style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={audioRows.length === 0 || isSaving || isRecognizing}
+                  className="flex-1 sm:flex-initial px-4 sm:px-6 py-2.5 rounded-xl text-sm font-bold text-white flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 shadow-md"
+                  style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
+                >
+                  {isSaving ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Save className="w-4 h-4 shrink-0" />}
+                  <span>保存课文与 {audioRows.length} 句真人语音</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* ==================== 模式 3：JSON 批量双栏模式 ==================== */}
+        {mode === 'json' && (
+          <form onSubmit={handleSubmitJson} className="flex-1 flex flex-col min-h-0">
+            <div
+              className="px-6 py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+              style={{ borderColor: 'var(--border-color)' }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const content = getLessonJsonTemplate(bookId, lessonId, books);
+                    const blob = new Blob([content], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${bookId}-lesson-${lessonId}-template.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer"
+                  style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>下载 JSON 模板</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jsonFileInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer"
+                  style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>选择本地 JSON 文件</span>
+                </button>
+                <input
+                  ref={jsonFileInputRef}
+                  type="file"
+                  accept="application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      const reader = new FileReader();
+                      reader.onload = () => setJsonText(String(reader.result ?? ''));
+                      reader.readAsText(f);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+              <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                支持单课对象或整册数组批量导入
+              </span>
+            </div>
+
+            <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden">
+              <div
+                className="lg:col-span-7 p-5 flex flex-col border-b lg:border-b-0 lg:border-r min-h-0"
+                style={{ borderColor: 'var(--border-color)' }}
+              >
+                <textarea
+                  ref={jsonTextareaRef}
+                  required
+                  value={jsonText}
+                  onChange={(e) => setJsonText(e.target.value)}
+                  placeholder='粘贴单课 JSON 或整册数组...'
+                  className="flex-1 w-full p-4 rounded-2xl border text-xs font-mono-code leading-relaxed outline-none focus:ring-2 focus:ring-sky-400/50 resize-none"
+                  style={{
+                    backgroundColor: 'var(--bg-card)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+              </div>
+
+              <div
+                className="lg:col-span-5 p-5 flex flex-col min-h-0 overflow-y-auto"
+                style={{ backgroundColor: 'color-mix(in srgb, var(--bg-primary) 50%, transparent)' }}
+              >
+                <div className="text-xs font-bold mb-3">JSON 实时校验预览</div>
+                {jsonPreview.parseError ? (
+                  <div className="p-4 rounded-2xl border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs">
+                    {jsonPreview.parseError}
+                  </div>
+                ) : jsonPreview.lessons.length === 0 ? (
+                  <div
+                    className="flex-1 rounded-2xl border border-dashed flex items-center justify-center text-xs"
+                    style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+                  >
+                    粘贴 JSON 后实时预览课程清单
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-emerald-400">
+                      ✓ 校验通过：共 {jsonPreview.lessons.length} 篇课文
+                    </div>
+                    {jsonPreview.lessons.map((l) => (
+                      <div
+                        key={`${l.bookId}-${l.id}`}
+                        className="p-3 rounded-2xl border"
+                        style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+                      >
+                        <div className="text-xs font-bold text-sky-400">
+                          {findBookMeta(books, l.bookId).shortName} · L{l.id} ({l.sentences.length} 句)
+                        </div>
+                        <div className="text-sm font-semibold">{l.title}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div
+              className="px-6 py-4 border-t flex justify-end gap-2.5 shrink-0"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+            >
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2.5 rounded-xl border text-sm cursor-pointer"
+                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="px-6 py-2.5 rounded-xl text-sm font-bold text-white cursor-pointer shadow-md"
+                style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
+              >
+                确认导入 JSON
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};

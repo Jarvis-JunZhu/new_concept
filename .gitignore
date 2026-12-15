@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build & Cache
+dist/
+.wrangler/
+*.tsbuildinfo
+.vite/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+
+# Local reference source PDF (already parsed into src/config/nce2Lessons.json)
+*.pdf

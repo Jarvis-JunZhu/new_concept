@@ -1,0 +1,323 @@
+import { describe, it, expect } from 'vitest';
+import { diffSentence } from './diffEngine';
+import { computeNextReview, isDueForReview } from './srsEngine';
+import {
+  buildLessonFromText,
+  parseLessonJson,
+  getLessonJsonTemplate,
+  splitSentences,
+} from './lessonImporter';
+import { aggregateShadowingScores, scoreSpokenSentence } from './speechScoring';
+import { buildUpcomingOrder } from './audioEngine';
+import { buildAutoStages, parseCurriculumConfig } from '../config/curriculum';
+import {
+  concatPcmSegments,
+  concatPcmSegmentsWithTimeline,
+  encodePcmToWav,
+  trimPcmSilence,
+} from './audioMerger';
+import {
+  alignSentencesWithWhisperWords,
+  computeAutoSliceBoundaries,
+  groupWhisperChunksIntoSentences,
+} from './audioSlicer';
+import { splitAudioIntoSpeechWindows } from './audioVad';
+
+describe('diffSentence 听写与默写比对引擎', () => {
+  it('完全匹配时应忽略大小写和标点差异并给出 100% 准确率', () => {
+    const res = diffSentence('Last week, I went to the theatre!', 'last week i went to the theatre');
+    expect(res.isExactMatch).toBe(true);
+    expect(res.accuracy).toBe(100);
+    expect(res.tokens.every((t) => t.status === 'correct')).toBe(true);
+  });
+
+  it('存在拼写错误与漏词时应精准标出 wrong 与 missing', () => {
+    const res = diffSentence('I had a very good seat.', 'I has a good seat');
+    expect(res.isExactMatch).toBe(false);
+    expect(res.tokens.some((t) => t.status === 'wrong' && t.expected === 'had')).toBe(true);
+    expect(res.tokens.some((t) => t.status === 'missing' && t.word === 'very')).toBe(true);
+    expect(res.accuracy).toBeLessThan(100);
+  });
+});
+
+describe('srsEngine 艾宾浩斯遗忘曲线调度', () => {
+  it('good 反馈应推进间隔天数，forgot 反馈应重置为 1 天', () => {
+    const now = 1_700_000_000_000;
+    const step1 = computeNextReview(0, 'good', now);
+    expect(step1.nextStep).toBe(1);
+    expect(step1.intervalDays).toBe(2);
+
+    const reset = computeNextReview(3, 'forgot', now);
+    expect(reset.nextStep).toBe(0);
+    expect(reset.intervalDays).toBe(1);
+
+    expect(isDueForReview(now - 1000, now)).toBe(true);
+    expect(isDueForReview(step1.nextReviewAt, now)).toBe(false);
+  });
+});
+
+describe('lessonImporter 课文一键导入与关卡生成', () => {
+  it('应能从纯文本自动切句并生成完整四关数据结构', () => {
+    const lesson = buildLessonFromText({
+      bookId: 'nce-2',
+      id: 3,
+      title: 'Please send me a card',
+      zhTitle: '请给我寄一张明信片',
+      enText: 'Postcards always spoil my holidays. Last summer, I went to Italy.',
+      zhText: '明信片总搅得我假日不得安宁。去年夏天，我去了意大利。',
+    });
+    expect(lesson.bookId).toBe('nce-2');
+    expect(lesson.id).toBe(3);
+    expect(lesson.isPlayable).toBe(true);
+    expect(lesson.sentences).toHaveLength(2);
+    expect(lesson.grammarClozes.length).toBeGreaterThan(0);
+    expect(lesson.syntaxOrders.length).toBeGreaterThan(0);
+  });
+
+  it('粘贴多段英文或句号后无空格时，应按英文句号精准断句且保护缩写', () => {
+    const raw = `Last week Mr. Smith went to the theatre.He had a good seat!\nThe play was 3.5 hours long. "I can't hear a word!" he said.`;
+    const res = splitSentences(raw, false);
+    expect(res).toEqual([
+      'Last week Mr. Smith went to the theatre.',
+      'He had a good seat!',
+      'The play was 3.5 hours long.',
+      '"I can\'t hear a word!" he said.',
+    ]);
+  });
+
+  it('应能解析标准单课 JSON 模板', () => {
+    const raw = getLessonJsonTemplate('nce-3', 4);
+    const parsedList = parseLessonJson(raw);
+    expect(parsedList).toHaveLength(1);
+    expect(parsedList[0].bookId).toBe('nce-3');
+    expect(parsedList[0].id).toBe(4);
+    expect(parsedList[0].isPlayable).toBe(true);
+    expect(parsedList[0].sentences.length).toBeGreaterThan(0);
+  });
+});
+
+describe('speechScoring 口语跟读多维打分引擎', () => {
+  it('完整准确跟读应给出 S 级高分与全绿 exact 标记', () => {
+    const report = scoreSpokenSentence(
+      'Last week I went to the theatre.',
+      'last week i went to the theatre',
+      3000
+    );
+    expect(report.mode).toBe('scored');
+    expect(report.overall).toBeGreaterThanOrEqual(93);
+    expect(report.grade).toBe('S');
+    expect(report.words.every((w) => w.status === 'exact')).toBe(true);
+  });
+
+  it('近似音或轻微偏差应标记 close，漏读词应标记 missed', () => {
+    const report = scoreSpokenSentence(
+      'I had a very good seat.',
+      'I had a very good',
+      2500
+    );
+    expect(report.mode).toBe('scored');
+    expect(report.words.some((w) => w.word === 'seat' && w.status === 'missed')).toBe(true);
+    expect(report.completeness).toBeLessThan(100);
+  });
+
+  it('未识别到人声时应平滑降级为 self-check 模式', () => {
+    const report = scoreSpokenSentence('Excuse me!', '');
+    expect(report.mode).toBe('self-check');
+    expect(report.overall).toBe(0);
+  });
+
+  it('复读汇总引擎应正确计算整篇平均分、等级与薄弱句列表', () => {
+    const r0 = scoreSpokenSentence('It was Sunday.', 'it was sunday', 1400);
+    const r1 = scoreSpokenSentence('I never get up early on Sundays.', 'i never get up', 2500);
+    const summary = aggregateShadowingScores({ 0: r0, 1: r1 }, [0, 1]);
+    expect(summary.scoredCount).toBe(2);
+    expect(summary.totalCount).toBe(2);
+    expect(summary.overall).toBeGreaterThan(50);
+    expect(summary.weakSentenceIndices).toContain(1);
+  });
+});
+
+describe('audioEngine 播放预缓存队列排序', () => {
+  it('播放第 i 句时应将 i+1、i+2 等后续句子排在最前面优先缓存', () => {
+    const order = buildUpcomingOrder(['s1', 's2', 's3', 's4', 's5'], 1);
+    expect(order).toEqual(['s3', 's4', 's5', 's1', 's2']);
+  });
+});
+
+describe('curriculum 通用教材配置引擎', () => {
+  it('应按任意总课数自动生成阶段分组并支持解析自定义教材配置包', () => {
+    const stages = buildAutoStages(25, 10);
+    expect(stages).toHaveLength(3);
+    expect(stages[2].range).toEqual([21, 25]);
+
+    const config = parseCurriculumConfig(
+      JSON.stringify({
+        books: [{ id: 'ielts-1', shortName: '雅思精听', name: '雅思真题精听', totalLessons: 15 }],
+        lessons: [
+          {
+            bookId: 'ielts-1',
+            id: 1,
+            unit: 1,
+            title: 'Campus Tour',
+            zhTitle: '校园导览',
+            sentences: [{ id: 's1', en: 'Welcome to the campus.', zh: '欢迎来到校园。' }],
+          },
+        ],
+      })
+    );
+    expect(config.books[0].id).toBe('ielts-1');
+    expect(config.books[0].stages.length).toBeGreaterThan(0);
+    expect(config.lessons[0].isPlayable).toBe(true);
+  });
+});
+
+describe('audioMerger 多句录音无缝拼接与 WAV 编码', () => {
+  it('应按指定句间静音间隔拼接 PCM 并产出合法 RIFF/WAVE Blob', async () => {
+    const seg1 = new Float32Array([0.2, 0.4, 0.6]);
+    const seg2 = new Float32Array([-0.2, -0.5]);
+    const merged = concatPcmSegments([seg1, seg2], 10, 0.5); // 5个静音采样点
+    expect(merged.length).toBe(3 + 5 + 2);
+    expect(merged[0]).toBeCloseTo(0.2);
+    expect(merged[4]).toBe(0);
+    expect(merged[8]).toBeCloseTo(-0.2);
+
+    const wavBlob = encodePcmToWav(merged, 16000);
+    expect(wavBlob.type).toBe('audio/wav');
+    expect(wavBlob.size).toBe(44 + merged.length * 2);
+  });
+
+  it('应能裁剪单句首尾冗余静音并输出每句准确起始时间轴', () => {
+    const noisy = new Float32Array([0, 0, 0, 0, 0.5, 0.3, 0, 0, 0, 0]);
+    const trimmed = trimPcmSilence(noisy, 100, 0.01, 0.01); // pad = 1 sample
+    expect(trimmed.length).toBeLessThan(noisy.length);
+
+    const { startTimes } = concatPcmSegmentsWithTimeline(
+      [new Float32Array(100), new Float32Array(200)],
+      100,
+      0.2
+    );
+    expect(startTimes[0]).toBe(0);
+    expect(startTimes[1]).toBeCloseTo(1.2);
+  });
+});
+
+describe('audioSlicer 根据文章自动静音谷点裁剪', () => {
+  it('应准确在两段语音之间的静音谷点处切分出与句子数一致的片段', () => {
+    // 构造 200 帧 (每帧 0.02s = 总长 4.0s)：
+    // 10..90 帧为第一句声音，90..115 帧为句间静音谷，115..190 帧为第二句声音
+    const energies = new Float32Array(200);
+    for (let i = 10; i < 90; i++) energies[i] = 0.4;
+    for (let i = 115; i < 190; i++) energies[i] = 0.4;
+
+    const bounds = computeAutoSliceBoundaries(
+      energies,
+      0.02,
+      4.0,
+      ['Last week I went to the theatre.', 'I had a very good seat.'],
+      0
+    );
+    expect(bounds).toHaveLength(2);
+    // 切点应落在 90..115 帧 (1.8s ~ 2.3s) 静音谷内
+    expect(bounds[0].endSec).toBeGreaterThanOrEqual(1.8);
+    expect(bounds[0].endSec).toBeLessThanOrEqual(2.3);
+    expect(bounds[1].startSec).toBe(bounds[0].endSec);
+  });
+
+  it('Whisper 词级强制对齐应自动跳过开头旁白并精准锁定正文每句起止时间', () => {
+    const mockWhisperChunks = [
+      // 开头 0~5.5s 为教材标题旁白，应被自动跳过
+      { text: ' Lesson', timestamp: [0.2, 0.8] as [number, number] },
+      { text: ' one.', timestamp: [0.8, 1.3] as [number, number] },
+      { text: ' A', timestamp: [1.5, 1.7] as [number, number] },
+      { text: ' private', timestamp: [1.7, 2.3] as [number, number] },
+      { text: ' conversation.', timestamp: [2.3, 3.2] as [number, number] },
+      // 正文第 1 句 (6.0s ~ 8.5s)
+      { text: ' Last', timestamp: [6.0, 6.4] as [number, number] },
+      { text: ' week', timestamp: [6.4, 6.8] as [number, number] },
+      { text: ' I', timestamp: [6.8, 7.0] as [number, number] },
+      { text: ' went', timestamp: [7.0, 7.4] as [number, number] },
+      { text: ' to', timestamp: [7.4, 7.6] as [number, number] },
+      { text: ' the', timestamp: [7.6, 7.8] as [number, number] },
+      { text: ' theatre.', timestamp: [7.8, 8.5] as [number, number] },
+      // 正文第 2 句 (9.2s ~ 11.0s)
+      { text: ' I', timestamp: [9.2, 9.4] as [number, number] },
+      { text: ' had', timestamp: [9.4, 9.7] as [number, number] },
+      { text: ' a', timestamp: [9.7, 9.9] as [number, number] },
+      { text: ' good', timestamp: [9.9, 10.3] as [number, number] },
+      { text: ' seat.', timestamp: [10.3, 11.0] as [number, number] },
+    ];
+
+    const aligned = alignSentencesWithWhisperWords(
+      ['Last week I went to the theatre.', 'I had a good seat.'],
+      mockWhisperChunks,
+      12.0
+    );
+
+    expect(aligned).toHaveLength(2);
+    // 第 1 句自动跳过 0~5.5s 旁白，精准落在 5.9s ~ 8.6s 左右
+    expect(aligned[0].startSec).toBeGreaterThanOrEqual(5.8);
+    expect(aligned[0].startSec).toBeLessThanOrEqual(6.1);
+    expect(aligned[0].endSec).toBeGreaterThanOrEqual(8.4);
+    expect(aligned[0].endSec).toBeLessThanOrEqual(8.7);
+    expect(aligned[0].confidence).toBe(100);
+    // 第 2 句精准落在 9.1s ~ 11.1s
+    expect(aligned[1].startSec).toBeGreaterThanOrEqual(9.0);
+    expect(aligned[1].endSec).toBeGreaterThanOrEqual(10.9);
+    expect(aligned[1].confidence).toBe(100);
+  });
+
+  it('按 Whisper 自然句切分应根据句末标点与长停顿精确成句', () => {
+    const chunks = [
+      { text: ' Hello', timestamp: [0.5, 0.9] as [number, number] },
+      { text: ' world.', timestamp: [0.9, 1.4] as [number, number] },
+      { text: ' How', timestamp: [1.8, 2.0] as [number, number] },
+      { text: ' are', timestamp: [2.0, 2.2] as [number, number] },
+      { text: ' you?', timestamp: [2.2, 2.6] as [number, number] },
+    ];
+    const grouped = groupWhisperChunksIntoSentences(chunks, 3.0);
+    expect(grouped).toHaveLength(2);
+    expect(grouped[0].en).toBe('Hello world.');
+    expect(grouped[1].en).toBe('How are you?');
+    expect(grouped[0].endSec).toBeLessThanOrEqual(grouped[1].startSec);
+  });
+
+  it('VAD 预分段应将 78s 长音频在静音停顿处切分为多个 <=20s 的单调不重叠语音段，且保留开头标题', () => {
+    const sr = 16000;
+    const totalSec = 78;
+    const pcm = new Float32Array(sr * totalSec);
+    // 模拟真实新概念 2 第 1 课结构：标题(0.5~3s)、提问(4.5~12s)、正文每句约 3s 间隔 0.9s
+    const speechRanges: Array<[number, number]> = [
+      [0.5, 3.0],
+      [4.5, 12.0],
+      [14.0, 17.5],
+      [18.5, 22.0],
+      [23.0, 26.5],
+      [27.5, 31.0],
+      [32.0, 36.0],
+      [37.0, 41.0],
+      [42.0, 46.5],
+      [47.5, 52.0],
+      [53.0, 58.0],
+      [59.0, 65.0],
+      [66.0, 72.0],
+      [73.0, 77.2],
+    ];
+    for (const [s, e] of speechRanges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.1);
+      }
+    }
+
+    const windows = splitAudioIntoSpeechWindows(pcm, sr);
+    expect(windows.length).toBeGreaterThanOrEqual(4);
+    // 开头 0.5s~3.0s 标题段必须被完整覆盖，绝不丢失
+    expect(windows[0].startSec).toBeLessThanOrEqual(0.5);
+    for (let i = 0; i < windows.length; i++) {
+      expect(windows[i].endSec - windows[i].startSec).toBeLessThanOrEqual(20.5);
+      if (i > 0) {
+        expect(windows[i].startSec).toBeGreaterThanOrEqual(windows[i - 1].endSec - 0.01);
+      }
+    }
+    expect(windows[windows.length - 1].endSec).toBeGreaterThanOrEqual(77.2);
+  });
+});
