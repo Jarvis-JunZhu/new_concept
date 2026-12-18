@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Play,
   Flame,
@@ -6,20 +6,25 @@ import {
   PenTool,
   Repeat,
   ArrowRight,
-  Plus,
   Sparkles,
   Award,
-  Pencil,
   CheckCircle2,
   Cloud,
+  Volume2,
+  BookOpen,
 } from 'lucide-react';
 import {
   findBookMeta,
   getAllReadyLessons,
+  getLessonsForBook,
   makeLessonKey,
   resolveLesson,
 } from '../config/curriculum';
 import { getLessonProgressSummary } from '../utils/progressStats';
+import {
+  CloudBookPicker,
+  type CloudSelectionApplyPayload,
+} from '../components/CloudBookPicker';
 import type {
   BookId,
   BookMeta,
@@ -39,9 +44,9 @@ interface HomePageProps {
   stats: UserStats;
   onStartLesson: (lesson: LessonData, mode?: StudioMode) => void;
   onGoLibrary: () => void;
-  onOpenImport: (bookId: BookId) => void;
-  onEditLesson: (lesson: LessonData) => void;
   onOpenCloudCatalog: () => void;
+  onApplyCloudSelection: (payload: CloudSelectionApplyPayload) => void;
+  onGoAdmin: () => void;
 }
 
 export const HomePage: React.FC<HomePageProps> = ({
@@ -53,20 +58,50 @@ export const HomePage: React.FC<HomePageProps> = ({
   stats,
   onStartLesson,
   onGoLibrary,
-  onOpenImport,
-  onEditLesson,
   onOpenCloudCatalog,
+  onApplyCloudSelection,
+  onGoAdmin,
 }) => {
-  const readyLessons = getAllReadyLessons(books, customLessons);
-  const candidate = resolveLesson(books, lastStudied.bookId, lastStudied.lessonId, customLessons);
-  const heroLesson = (candidate?.isPlayable ? candidate : readyLessons[0]) ?? candidate;
+  const readyLessons = useMemo(
+    () => getAllReadyLessons(books, customLessons),
+    [books, customLessons]
+  );
+
+  const [filterBookId, setFilterBookId] = useState<BookId | 'all'>('all');
+
+  // 严格只从本地已真实缓存的可学课文中选取焦点课，绝不回退到未缓存空壳课
+  const candidate = resolveLesson(
+    books,
+    lastStudied.bookId,
+    lastStudied.lessonId,
+    customLessons
+  );
+  const heroLesson = candidate ?? readyLessons[0] ?? null;
+
+  const heroKey = heroLesson ? makeLessonKey(heroLesson.bookId, heroLesson.id) : '';
   const heroProgress = heroLesson
-    ? getLessonProgressSummary(
-        makeLessonKey(heroLesson.bookId, heroLesson.id),
-        progressMap,
-        speakingBestScores
-      )
+    ? getLessonProgressSummary(heroKey, progressMap, speakingBestScores)
     : null;
+
+  // 智能推荐下一步模式与下一课
+  const recommendedMode: StudioMode = useMemo(() => {
+    if (!heroProgress) return lastStudied.mode;
+    const order: StudioMode[] = ['warmup', 'listen', 'dictation', 'shadowing'];
+    const firstUndone = order.find((m) => !heroProgress.steps[m]);
+    return firstUndone ?? lastStudied.mode;
+  }, [heroProgress, lastStudied.mode]);
+
+  const nextRecommendedLesson = useMemo(() => {
+    if (!heroLesson) return null;
+    const book = books.find((b) => b.id === heroLesson.bookId);
+    if (!book) return null;
+    const siblings = getLessonsForBook(book, customLessons);
+    const idx = siblings.findIndex((l) => l.id === heroLesson.id);
+    if (idx !== -1 && idx + 1 < siblings.length) {
+      return siblings[idx + 1];
+    }
+    return null;
+  }, [heroLesson, books, customLessons]);
 
   const goalPct = Math.min(
     100,
@@ -76,7 +111,13 @@ export const HomePage: React.FC<HomePageProps> = ({
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - goalPct / 100);
 
-  const quickModes: { id: StudioMode; label: string; desc: string; icon: React.ReactNode; color: string }[] = [
+  const quickModes: {
+    id: StudioMode;
+    label: string;
+    desc: string;
+    icon: React.ReactNode;
+    color: string;
+  }[] = [
     {
       id: 'warmup',
       label: '1. 预热盲听',
@@ -94,7 +135,7 @@ export const HomePage: React.FC<HomePageProps> = ({
     {
       id: 'dictation',
       label: '3. 智能盲写',
-      desc: '词槽逐词点亮 · 零挫败感',
+      desc: '三关递进闯关 · 零挫败感',
       icon: <PenTool className="w-4 h-4" />,
       color: 'text-emerald-400',
     },
@@ -107,9 +148,95 @@ export const HomePage: React.FC<HomePageProps> = ({
     },
   ];
 
+  const modeNameMap: Record<StudioMode, string> = {
+    warmup: '1. 预热盲听',
+    listen: '2. 盲听跟读',
+    dictation: '3. 智能盲写',
+    shadowing: '4. 复读打分',
+  };
+
+  // ==================== 空缓存状态：必须先从云端勾选教材后才加载显示 ====================
+  if (books.length === 0 || !heroLesson) {
+    return (
+      <div className="space-y-6">
+        <section className="glass-panel rounded-3xl p-6 sm:p-8 relative overflow-hidden">
+          <div
+            className="absolute -right-24 -top-24 w-72 h-72 rounded-full blur-3xl opacity-20 pointer-events-none"
+            style={{ background: 'linear-gradient(135deg, #38bdf8, #10b981)' }}
+          />
+          <div className="relative space-y-4">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/15 text-sky-400 border border-sky-400/25">
+              <Cloud className="w-3.5 h-3.5" />
+              <span>云端驱动 · 按需勾选缓存</span>
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+              欢迎来到 EchoStudio 英语精练台
+            </h1>
+            <p className="text-sm max-w-2xl leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              你当前本地尚未加载任何教材。请在下方<strong>勾选你想学习的云端教材</strong>并加载到本地书架，即可开启「连贯预热 → 盲听跟读 → 三关盲写 → 复读合成」四步闭环训练。
+            </p>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
+              {quickModes.map((m) => (
+                <div
+                  key={m.id}
+                  className="p-3 rounded-2xl border"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--bg-secondary) 65%, transparent)',
+                    borderColor: 'var(--border-color)',
+                  }}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold">
+                    <span className={m.color}>{m.icon}</span>
+                    <span>{m.label}</span>
+                  </div>
+                  <div className="text-[11px] mt-1" style={{ color: 'var(--text-muted)' }}>
+                    {m.desc}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* 直接内嵌云端教材勾选面板，一步到位 */}
+        <section className="glass-panel rounded-3xl overflow-hidden flex flex-col">
+          <div
+            className="px-5 py-4 border-b flex items-center gap-2.5"
+            style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+          >
+            <BookOpen className="w-5 h-5 text-sky-400" />
+            <div>
+              <h2 className="font-bold text-base">第一步：从云端书城勾选教材加载到本地</h2>
+              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                未勾选的教材不会占用本地空间，也不会在你的书架中显示
+              </p>
+            </div>
+          </div>
+          <CloudBookPicker
+            installedBooks={books}
+            cachedLessons={customLessons}
+            onApplySelection={onApplyCloudSelection}
+            onGoAdmin={onGoAdmin}
+          />
+        </section>
+      </div>
+    );
+  }
+
+  const effectiveFilter =
+    filterBookId === 'all' || books.some((b) => b.id === filterBookId) ? filterBookId : 'all';
+  const displayedLessons =
+    effectiveFilter === 'all'
+      ? readyLessons
+      : readyLessons.filter((l) => l.bookId === effectiveFilter);
+
+  const heroBookMeta = findBookMeta(books, heroLesson.bookId);
+  const heroHasCloudAudio = heroLesson.sentences.some((s) => Boolean(s.audioUrl));
+
   return (
     <div className="space-y-8">
-      {/* 问候与今日焦点 Hero 主卡 */}
+      {/* 今日焦点 Hero 主卡 */}
       <section className="glass-panel rounded-3xl p-6 sm:p-8 relative overflow-hidden">
         <div
           className="absolute -right-24 -top-24 w-72 h-72 rounded-full blur-3xl opacity-20 pointer-events-none"
@@ -118,73 +245,74 @@ export const HomePage: React.FC<HomePageProps> = ({
 
         <div className="relative flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="space-y-4 max-w-xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/15 text-sky-400 border border-sky-400/25">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>
-                继续上次学习 · {heroLesson ? findBookMeta(books, heroLesson.bookId).shortName : books[0]?.shortName}
-              </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/15 text-sky-400 border border-sky-400/25">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>当前在学 · {heroBookMeta.shortName}</span>
+              </div>
+              {heroHasCloudAudio && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-400">
+                  <Volume2 className="w-3 h-3" />
+                  云端高清原声
+                </span>
+              )}
             </div>
 
-            {heroLesson ? (
-              <div className="space-y-2.5">
-                <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
-                  {heroLesson.title}
-                </h1>
-                <p className="text-sm sm:text-base" style={{ color: 'var(--text-secondary)' }}>
-                  Lesson {heroLesson.id} · {heroLesson.zhTitle} · 共 {heroLesson.sentences.length} 句地道表达
-                </p>
-                {heroProgress && (
-                  <div className="flex items-center gap-3 pt-0.5 max-w-sm">
+            <div className="space-y-2.5">
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
+                {heroLesson.title}
+              </h1>
+              <p className="text-sm sm:text-base" style={{ color: 'var(--text-secondary)' }}>
+                Lesson {heroLesson.id} · {heroLesson.zhTitle} · 共 {heroLesson.sentences.length} 句地道表达
+              </p>
+              {heroProgress && (
+                <div className="flex items-center gap-3 pt-0.5 max-w-sm">
+                  <div
+                    className="flex-1 h-2 rounded-full overflow-hidden"
+                    style={{ backgroundColor: 'var(--bg-secondary)' }}
+                  >
                     <div
-                      className="flex-1 h-2 rounded-full overflow-hidden"
-                      style={{ backgroundColor: 'var(--bg-secondary)' }}
-                    >
-                      <div
-                        className="h-full rounded-full transition-all duration-500"
-                        style={{
-                          width: `${heroProgress.percent}%`,
-                          background: 'linear-gradient(90deg, #0ea5e9 0%, #10b981 100%)',
-                        }}
-                      />
-                    </div>
-                    <span className="text-xs font-mono-code font-bold text-emerald-400 shrink-0">
-                      本课进度 {heroProgress.percent}% ({heroProgress.completedSteps}/4)
-                    </span>
+                      className="h-full rounded-full transition-all duration-500"
+                      style={{
+                        width: `${heroProgress.percent}%`,
+                        background: 'linear-gradient(90deg, #0ea5e9 0%, #10b981 100%)',
+                      }}
+                    />
                   </div>
-                )}
-              </div>
-            ) : (
-              <div>
-                <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
-                  欢迎来到 EchoStudio
-                </h1>
-                <p className="mt-1.5 text-sm sm:text-base" style={{ color: 'var(--text-secondary)' }}>
-                  先从云端勾选你需要的英语教材加载到本地，即可开启沉浸盲听、盲写与复读打分
-                </p>
-              </div>
-            )}
+                  <span className="text-xs font-mono-code font-bold text-emerald-400 shrink-0">
+                    本课进度 {heroProgress.percent}% ({heroProgress.completedSteps}/4)
+                  </span>
+                </div>
+              )}
+            </div>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              {heroLesson ? (
+              <button
+                onClick={() => onStartLesson(heroLesson, recommendedMode)}
+                className="px-6 py-3 rounded-2xl text-sm font-bold text-white flex items-center gap-2 cursor-pointer transition hover:scale-[1.02] active:scale-[0.99] shadow-lg"
+                style={{
+                  background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)',
+                  boxShadow: '0 10px 28px -8px rgba(14, 165, 233, 0.5)',
+                }}
+              >
+                <Play className="w-4 h-4 fill-white" />
+                <span>
+                  {heroProgress?.isCompleted
+                    ? '回顾本课训练'
+                    : heroProgress?.isStarted
+                    ? `继续 ${modeNameMap[recommendedMode]}`
+                    : '开始第 1 步：预热盲听'}
+                </span>
+              </button>
+
+              {heroProgress?.isCompleted && nextRecommendedLesson && (
                 <button
-                  onClick={() => onStartLesson(heroLesson, lastStudied.mode)}
-                  className="px-6 py-3 rounded-2xl text-sm font-bold text-white flex items-center gap-2 cursor-pointer transition hover:scale-[1.02] active:scale-[0.99] shadow-lg"
-                  style={{
-                    background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)',
-                    boxShadow: '0 10px 28px -8px rgba(14, 165, 233, 0.5)',
-                  }}
+                  onClick={() => onStartLesson(nextRecommendedLesson, 'warmup')}
+                  className="px-4 py-3 rounded-2xl border text-sm font-bold text-emerald-400 flex items-center gap-1.5 cursor-pointer hover:bg-emerald-500/10 transition"
+                  style={{ borderColor: 'rgba(16, 185, 129, 0.45)' }}
                 >
-                  <Play className="w-4 h-4 fill-white" />
-                  <span>一秒进入学习台</span>
-                </button>
-              ) : (
-                <button
-                  onClick={onOpenCloudCatalog}
-                  className="px-6 py-3 rounded-2xl text-sm font-bold text-white flex items-center gap-2 cursor-pointer shadow-lg"
-                  style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
-                >
-                  <Cloud className="w-4 h-4" />
-                  <span>从云端勾选教材</span>
+                  <span>下一课 L{nextRecommendedLesson.id}</span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               )}
 
@@ -196,13 +324,13 @@ export const HomePage: React.FC<HomePageProps> = ({
                   color: 'var(--text-secondary)',
                 }}
               >
-                <span>切换其他课文</span>
+                <span>我的书架 ({books.length}本)</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>
           </div>
 
-          {/* 右侧：Apple Watch 风格今日目标环 */}
+          {/* 右侧：今日目标环 */}
           <div
             className="p-5 rounded-2xl border flex items-center gap-5 shrink-0"
             style={{
@@ -245,8 +373,11 @@ export const HomePage: React.FC<HomePageProps> = ({
             </div>
 
             <div className="space-y-1">
-              <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                今日轻松目标
+              <div
+                className="text-xs font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                今日学习目标
               </div>
               <div className="text-lg font-bold">
                 {stats.todayCompleted}{' '}
@@ -255,79 +386,116 @@ export const HomePage: React.FC<HomePageProps> = ({
                 </span>
               </div>
               <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                {goalPct >= 100
-                  ? '今日目标已达成，太棒了！'
-                  : '每天练几句，轻松保持语感'}
+                {goalPct >= 100 ? '今日目标已达成，太棒了！' : '每天精练几句，稳步建立英语语感'}
               </div>
             </div>
           </div>
         </div>
 
         {/* 四大核心训练快捷直达 */}
-        {heroLesson && (
-          <div
-            className="mt-7 pt-5 border-t grid grid-cols-2 lg:grid-cols-4 gap-3"
-            style={{ borderColor: 'var(--border-color)' }}
-          >
-            {quickModes.map((m) => {
-              const stepDone = Boolean(heroProgress?.steps[m.id]);
-              return (
-                <button
-                  key={m.id}
-                  onClick={() => onStartLesson(heroLesson, m.id)}
-                  className="p-3.5 rounded-2xl border text-left transition cursor-pointer hover:-translate-y-0.5"
-                  style={{
-                    backgroundColor: 'color-mix(in srgb, var(--bg-secondary) 65%, transparent)',
-                    borderColor: stepDone ? 'rgba(16, 185, 129, 0.45)' : 'var(--border-color)',
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2 font-semibold text-sm">
-                    <div className="flex items-center gap-2">
-                      <span className={m.color}>{m.icon}</span>
-                      <span>{m.label}</span>
-                    </div>
-                    {stepDone && (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    )}
+        <div
+          className="mt-7 pt-5 border-t grid grid-cols-2 lg:grid-cols-4 gap-3"
+          style={{ borderColor: 'var(--border-color)' }}
+        >
+          {quickModes.map((m) => {
+            const stepDone = Boolean(heroProgress?.steps[m.id]);
+            return (
+              <button
+                key={m.id}
+                onClick={() => onStartLesson(heroLesson, m.id)}
+                className="p-3.5 rounded-2xl border text-left transition cursor-pointer hover:-translate-y-0.5"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--bg-secondary) 65%, transparent)',
+                  borderColor: stepDone ? 'rgba(16, 185, 129, 0.45)' : 'var(--border-color)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className={m.color}>{m.icon}</span>
+                    <span>{m.label}</span>
                   </div>
-                  <div className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {stepDone ? '已完成 · 点击随时再练' : m.desc}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
+                  {stepDone && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                </div>
+                <div className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {stepDone ? '已完成 · 点击随时再练' : m.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
       </section>
 
-      {/* 精选开箱可学课程流 */}
+      {/* 本地已缓存课文列表 */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold">立即开练 · 已就绪精品课文</h2>
+            <h2 className="text-lg font-bold">已加载到本地的课文 ({displayedLessons.length})</h2>
             <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
-              点击任意卡片直接进入沉浸工作台，支持盲听、词槽盲写、复读与录音打分
+              仅展示你已从云端勾选并缓存到本地的教材内容，点击即可沉浸精练
             </p>
           </div>
-          <button
-            onClick={() => onOpenImport(heroLesson?.bookId ?? books[0]?.id ?? 'nce-2')}
-            className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:opacity-85"
-            style={{
-              backgroundColor: 'var(--bg-card)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <Plus className="w-3.5 h-3.5 text-sky-400" />
-            <span>导入自己的文章</span>
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {books.length > 1 && (
+              <div
+                className="inline-flex p-1 rounded-xl border gap-1 overflow-x-auto no-scrollbar"
+                style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setFilterBookId('all')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                    effectiveFilter === 'all' ? 'text-white' : ''
+                  }`}
+                  style={
+                    effectiveFilter === 'all'
+                      ? { backgroundColor: 'var(--accent)' }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  全部 ({readyLessons.length})
+                </button>
+                {books.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setFilterBookId(b.id)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                      effectiveFilter === b.id ? 'text-white' : ''
+                    }`}
+                    style={
+                      effectiveFilter === b.id
+                        ? { backgroundColor: 'var(--accent)' }
+                        : { color: 'var(--text-secondary)' }
+                    }
+                  >
+                    {b.shortName}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              onClick={onOpenCloudCatalog}
+              className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-sky-400 hover:text-sky-400 transition"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Cloud className="w-3.5 h-3.5 text-sky-400" />
+              <span>云端书城 · 增删教材</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {readyLessons.map((lesson) => {
+          {displayedLessons.map((lesson) => {
             const key = makeLessonKey(lesson.bookId, lesson.id);
             const bestSpeak = speakingBestScores[key];
             const lProg = getLessonProgressSummary(key, progressMap, speakingBestScores);
+            const hasCloudAudio = lesson.sentences.some((s) => Boolean(s.audioUrl));
 
             return (
               <div
@@ -340,9 +508,10 @@ export const HomePage: React.FC<HomePageProps> = ({
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/15 text-sky-400">
-                        {findBookMeta(books, lesson.bookId).shortName} · L{String(lesson.id).padStart(2, '0')}
+                        {findBookMeta(books, lesson.bookId).shortName} · L
+                        {String(lesson.id).padStart(2, '0')}
                       </span>
                       {lProg.isCompleted && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400">
@@ -350,31 +519,27 @@ export const HomePage: React.FC<HomePageProps> = ({
                           已通关
                         </span>
                       )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {bestSpeak ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400">
-                          <Award className="w-3.5 h-3.5" />
-                          口语 {bestSpeak}分
-                        </span>
-                      ) : (
-                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {lesson.sentences.length} 句
+                      {hasCloudAudio && (
+                        <span
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/10 text-sky-400"
+                          title="支持云端高清原声直连播放"
+                        >
+                          <Volume2 className="w-2.5 h-2.5" />
+                          原声
                         </span>
                       )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onEditLesson(lesson);
-                        }}
-                        className="p-1 rounded-lg border opacity-70 hover:opacity-100 hover:border-sky-400 hover:text-sky-400 transition cursor-pointer"
-                        style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
-                        title="编辑这篇文章"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
                     </div>
+
+                    {bestSpeak ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400 shrink-0">
+                        <Award className="w-3.5 h-3.5" />
+                        {bestSpeak}分
+                      </span>
+                    ) : (
+                      <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {lesson.sentences.length} 句
+                      </span>
+                    )}
                   </div>
 
                   <h3 className="mt-3 font-bold text-base group-hover:text-sky-400 transition">

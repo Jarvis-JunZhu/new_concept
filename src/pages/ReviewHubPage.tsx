@@ -53,7 +53,12 @@ export const ReviewHubPage: React.FC<ReviewHubPageProps> = ({
 }) => {
   const [tab, setTab] = useState<HubTab>('words');
 
-  const scheduled = Object.values(progressMap).filter((p) => p.nextReviewAt !== undefined);
+  // 仅展示当前本地已勾选缓存教材中的有效排期课程（未缓存的教材课程不显示，重新勾选后自动恢复）
+  const scheduled = Object.values(progressMap).filter(
+    (p) =>
+      p.nextReviewAt !== undefined &&
+      Boolean(resolveLesson(books, p.bookId, p.lessonId, customLessons))
+  );
   const dueList = scheduled.filter((p) => isDueForReview(p.nextReviewAt));
   const upcomingList = scheduled.filter((p) => !isDueForReview(p.nextReviewAt));
 

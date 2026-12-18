@@ -11,8 +11,6 @@ import {
   Flame,
   Download,
   Upload,
-  CheckCircle2,
-  Loader2,
   X,
   Play,
   ShieldCheck,
@@ -42,8 +40,11 @@ interface AppShellProps {
   onChangeVoice: (voiceId: KokoroVoiceId) => void;
   modelState: KokoroModelState;
   cachedAudioCount: number;
+  cachedBookCount: number;
+  cachedLessonCount: number;
   stats: UserStats;
   reviewBadgeCount: number;
+  onOpenCloudCatalog: () => void;
   onExportData: () => void;
   onImportData: (file: File) => void;
   children: React.ReactNode;
@@ -63,8 +64,11 @@ export const AppShell: React.FC<AppShellProps> = ({
   onChangeVoice,
   modelState,
   cachedAudioCount,
+  cachedBookCount,
+  cachedLessonCount,
   stats,
   reviewBadgeCount,
+  onOpenCloudCatalog,
   onExportData,
   onImportData,
   children,
@@ -77,8 +81,6 @@ export const AppShell: React.FC<AppShellProps> = ({
   };
   const [testingVoiceId, setTestingVoiceId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const activeVoice = KOKORO_VOICES.find((v) => v.id === voiceId) ?? KOKORO_VOICES[0];
 
   const handleTestVoice = (id: KokoroVoiceId) => {
     setTestingVoiceId(id);
@@ -95,7 +97,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const navItems: { id: ShellTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'home', label: '今日学习', icon: <Sparkles className="w-4 h-4" /> },
-    { id: 'library', label: '课程库', icon: <Library className="w-4 h-4" /> },
+    { id: 'library', label: '我的书架', icon: <Library className="w-4 h-4" /> },
     {
       id: 'review',
       label: '复习本',
@@ -192,45 +194,36 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span className="font-bold text-amber-400">{stats.streakDays} 天</span>
             </div>
 
-            {/* 云端音频状态胶囊 */}
-            <div
-              className="px-3 py-2.5 rounded-xl border space-y-1.5"
+            {/* 云端缓存状态与快捷勾选胶囊 */}
+            <button
+              type="button"
+              onClick={onOpenCloudCatalog}
+              className="w-full px-3 py-2.5 rounded-xl border space-y-1.5 text-left cursor-pointer hover:border-sky-400/60 transition"
               style={{
                 backgroundColor: 'var(--bg-card)',
                 borderColor: 'var(--border-color)',
               }}
+              title="点击打开云端书城勾选或卸载教材"
             >
               <div className="flex items-center justify-between text-[11px]">
-                <span className="flex items-center gap-1.5 font-medium truncate">
-                  {modelState.status === 'loading' ? (
-                    <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
-                  ) : modelState.status === 'ready' ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  ) : (
-                    <Cloud className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  )}
-                  <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
-                    {modelState.status === 'ready'
-                      ? '云端 + 离线语音就绪'
-                      : modelState.status === 'loading'
-                      ? `加载离线语音 ${modelState.progress}%`
-                      : '云端按需播放（免下载）'}
-                  </span>
+                <span className="flex items-center gap-1.5 font-semibold text-sky-400 truncate">
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">云端书城 · 勾选教材</span>
+                </span>
+                <span className="text-[10px] text-emerald-400 font-mono-code">
+                  {cachedBookCount} 本
                 </span>
               </div>
-              {modelState.status === 'loading' && (
-                <div className="w-full h-1 rounded-full bg-slate-700/60 overflow-hidden">
-                  <div
-                    className="h-full bg-sky-400 transition-all duration-300"
-                    style={{ width: `${modelState.progress}%` }}
-                  />
-                </div>
-              )}
-              <div className="text-[11px] flex items-center justify-between" style={{ color: 'var(--text-muted)' }}>
-                <span className="truncate">{activeVoice.label}</span>
-                <span>{cachedAudioCount} 句已缓存</span>
+              <div
+                className="text-[11px] flex items-center justify-between"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <span className="truncate">
+                  {cachedLessonCount > 0 ? `本地已缓存 ${cachedLessonCount} 课` : '暂未加载教材'}
+                </span>
+                <span>{cachedAudioCount} 句音频</span>
               </div>
-            </div>
+            </button>
 
             <button
               onClick={() => setInternalSettingsOpen(true)}
@@ -291,12 +284,15 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span className="font-bold text-sm">EchoStudio</span>
             </div>
             <div className="flex items-center gap-2">
-              {modelState.status === 'loading' && (
-                <span className="text-[11px] text-sky-400 flex items-center gap-1">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  {modelState.progress}%
-                </span>
-              )}
+              <button
+                type="button"
+                onClick={onOpenCloudCatalog}
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-sky-400 flex items-center gap-1 cursor-pointer"
+                style={{ borderColor: 'rgba(56,189,248,0.35)' }}
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>书城</span>
+              </button>
               <button
                 onClick={() => setInternalSettingsOpen(true)}
                 className="p-2 rounded-lg border cursor-pointer"
@@ -414,16 +410,23 @@ export const AppShell: React.FC<AppShellProps> = ({
               </div>
             </div>
 
-            {/* AI 音色选择与即时试听 */}
+            {/* 备用朗读口音与音色选择 */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                  Kokoro-82M 朗读音色
+                  备用朗读口音与音色
                 </span>
                 <span className="text-[11px] text-emerald-400">
-                  {modelState.status === 'ready' ? '离线可用' : `${modelState.progress}%`}
+                  {modelState.status === 'ready'
+                    ? '离线增强就绪'
+                    : modelState.status === 'loading'
+                    ? `加载中 ${modelState.progress}%`
+                    : '云端原声优先'}
                 </span>
               </div>
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                已配置云端音频的课文将直接播放云端高清原声；单字点读或无原声句子使用下方口音朗读。
+              </p>
               <div className="space-y-1.5">
                 {KOKORO_VOICES.map((v) => {
                   const selected = v.id === voiceId;

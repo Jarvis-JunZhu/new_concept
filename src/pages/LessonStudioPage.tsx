@@ -6,11 +6,12 @@ import {
   PenTool,
   Repeat,
   Zap,
-  Pencil,
   SlidersHorizontal,
-  Mic,
   CheckCircle2,
   Trophy,
+  ChevronLeft,
+  ChevronRight,
+  ArrowRight,
 } from 'lucide-react';
 import type {
   AccentType,
@@ -36,6 +37,8 @@ import type { LessonProgressSummary } from '../utils/progressStats';
 interface LessonStudioPageProps {
   bookMeta: BookMeta;
   lesson: LessonData;
+  prevLesson?: LessonData | null;
+  nextLesson?: LessonData | null;
   audioRevision: number;
   initialMode?: StudioMode;
   voiceId: KokoroVoiceId;
@@ -47,7 +50,7 @@ interface LessonStudioPageProps {
   onChangeRate: (rate: number) => void;
   onOpenSettings: () => void;
   onBack: () => void;
-  onOpenWorkbench: (initialTab: 'text' | 'audio') => void;
+  onNavigateLesson?: (target: LessonData) => void;
   onMarkStepCompleted: (mode: StudioMode) => void;
   onSentenceCompleted: (dictatedWords?: number) => void;
   onSpeakingScore: (score: number) => void;
@@ -67,6 +70,8 @@ const STUDIO_MODES: { id: StudioMode; label: string; icon: React.ReactNode }[] =
 export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
   bookMeta,
   lesson,
+  prevLesson,
+  nextLesson,
   audioRevision,
   initialMode = 'warmup',
   voiceId,
@@ -78,7 +83,7 @@ export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
   onChangeRate,
   onOpenSettings,
   onBack,
-  onOpenWorkbench,
+  onNavigateLesson,
   onMarkStepCompleted,
   onSentenceCompleted,
   onSpeakingScore,
@@ -124,7 +129,7 @@ export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
-      {/* 极简沉浸顶栏：返回 + 编辑/音频 + 音色设置 */}
+      {/* 极简沉浸顶栏：返回 + 上下课切换 + 偏好设置 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -143,39 +148,50 @@ export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
             <span>返回</span>
           </button>
 
-          <button
-            onClick={() => {
-              stopAudio();
-              onOpenWorkbench('text');
-            }}
-            className="px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer hover:border-sky-400 hover:text-sky-400 transition"
-            style={{
-              backgroundColor: 'var(--bg-card)',
-              borderColor: 'var(--border-color)',
-              color: 'var(--text-secondary)',
-            }}
-            title="修改当前课文的正文或翻译"
-          >
-            <Pencil className="w-3.5 h-3.5" />
-            <span>编辑课文</span>
-          </button>
-
-          <button
-            onClick={() => {
-              stopAudio();
-              onOpenWorkbench('audio');
-            }}
-            className="px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-emerald-400 hover:text-emerald-400 transition"
-            style={{
-              backgroundColor: 'var(--bg-card)',
-              borderColor: 'rgba(16,185,129,0.35)',
-              color: '#34d399',
-            }}
-            title="上传真人音频自动识别校准与绑定"
-          >
-            <Mic className="w-3.5 h-3.5" />
-            <span>真人音频</span>
-          </button>
+          {onNavigateLesson && (prevLesson || nextLesson) && (
+            <div
+              className="inline-flex items-center rounded-xl border overflow-hidden"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                borderColor: 'var(--border-color)',
+              }}
+            >
+              <button
+                type="button"
+                disabled={!prevLesson}
+                onClick={() => {
+                  if (!prevLesson) return;
+                  stopAudio();
+                  onNavigateLesson(prevLesson);
+                }}
+                className="px-2.5 py-2 text-xs flex items-center gap-1 cursor-pointer hover:text-sky-400 disabled:opacity-35 disabled:cursor-not-allowed transition"
+                style={{ color: 'var(--text-secondary)' }}
+                title={prevLesson ? `上一课：L${prevLesson.id} ${prevLesson.title}` : '已是第一课'}
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">上一课</span>
+              </button>
+              <span
+                className="w-px h-4"
+                style={{ backgroundColor: 'var(--border-color)' }}
+              />
+              <button
+                type="button"
+                disabled={!nextLesson}
+                onClick={() => {
+                  if (!nextLesson) return;
+                  stopAudio();
+                  onNavigateLesson(nextLesson);
+                }}
+                className="px-2.5 py-2 text-xs flex items-center gap-1 cursor-pointer hover:text-sky-400 disabled:opacity-35 disabled:cursor-not-allowed transition"
+                style={{ color: 'var(--text-secondary)' }}
+                title={nextLesson ? `下一课：L${nextLesson.id} ${nextLesson.title}` : '已是最后一课'}
+              >
+                <span className="hidden sm:inline">下一课</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <button
             onClick={onOpenSettings}
@@ -185,7 +201,7 @@ export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
               borderColor: 'var(--border-color)',
               color: 'var(--text-secondary)',
             }}
-            title="切换 AI 音色、主题与音效偏好"
+            title="切换朗读偏好、主题与音效"
           >
             <SlidersHorizontal className="w-4 h-4" />
           </button>
@@ -275,6 +291,34 @@ export const LessonStudioPage: React.FC<LessonStudioPageProps> = ({
           );
         })}
       </div>
+
+      {/* 本课四步全通关后的顺滑下一课引导条 */}
+      {lessonProgress.isCompleted && nextLesson && onNavigateLesson && (
+        <div
+          className="px-4 py-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'rgba(16, 185, 129, 0.1)',
+            borderColor: 'rgba(16, 185, 129, 0.35)',
+          }}
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
+            <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>恭喜！本课「预热 · 盲听 · 盲写 · 复读」四步已全部通关</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              stopAudio();
+              onNavigateLesson(nextLesson);
+            }}
+            className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer shadow-sm"
+            style={{ backgroundColor: 'var(--success)' }}
+          >
+            <span>继续挑战下一课 L{nextLesson.id}</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* 核心训练工作舞台 */}
       <div className="glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-7">

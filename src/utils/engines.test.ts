@@ -9,7 +9,14 @@ import {
 } from './lessonImporter';
 import { aggregateShadowingScores, scoreSpokenSentence } from './speechScoring';
 import { buildUpcomingOrder } from './audioEngine';
-import { buildAutoStages, parseCurriculumConfig } from '../config/curriculum';
+import {
+  buildAutoStages,
+  filterCachedBooksAndLessons,
+  getLessonsForBook,
+  makeLessonKey,
+  parseCurriculumConfig,
+  resolveLesson,
+} from '../config/curriculum';
 import {
   concatPcmSegments,
   concatPcmSegmentsWithTimeline,
@@ -168,6 +175,70 @@ describe('curriculum 通用教材配置引擎', () => {
     expect(config.books[0].id).toBe('ielts-1');
     expect(config.books[0].stages.length).toBeGreaterThan(0);
     expect(config.lessons[0].isPlayable).toBe(true);
+  });
+
+  it('严格执行云端按需勾选缓存原则：无本地缓存课文的教材与未缓存课号绝不返回空壳占位数据', () => {
+    const books = [
+      {
+        id: 'empty-book',
+        shortName: '空壳教材',
+        name: '未下载教材',
+        enName: '',
+        totalLessons: 96,
+        description: '',
+        stages: buildAutoStages(96, 24),
+      },
+      {
+        id: 'cached-book',
+        shortName: '已勾选教材',
+        name: '已缓存教材',
+        enName: '',
+        totalLessons: 50,
+        description: '',
+        stages: buildAutoStages(50, 25),
+      },
+    ];
+
+    const cachedLessons = {
+      [makeLessonKey('cached-book', 1)]: {
+        bookId: 'cached-book',
+        id: 1,
+        unit: 1,
+        title: 'Lesson One',
+        zhTitle: '第一课',
+        grammarFocus: [],
+        isPlayable: true,
+        sentences: [{ id: 's1', en: 'Hello there.', zh: '你好。' }],
+        grammarClozes: [],
+        syntaxOrders: [],
+      },
+      [makeLessonKey('orphan-book', 2)]: {
+        bookId: 'orphan-book',
+        id: 2,
+        unit: 1,
+        title: 'Orphan',
+        zhTitle: '孤儿课',
+        grammarFocus: [],
+        isPlayable: true,
+        sentences: [{ id: 's2', en: 'Orphan sentence.', zh: '孤儿句。' }],
+        grammarClozes: [],
+        syntaxOrders: [],
+      },
+    };
+
+    const sanitized = filterCachedBooksAndLessons(books, cachedLessons);
+    expect(sanitized.books).toHaveLength(1);
+    expect(sanitized.books[0].id).toBe('cached-book');
+    expect(Object.keys(sanitized.customLessons)).toEqual([makeLessonKey('cached-book', 1)]);
+
+    // 已缓存教材仅返回真实缓存的 1 课，绝不伪造其余 49 课空壳占位卡
+    const list = getLessonsForBook(sanitized.books[0], sanitized.customLessons);
+    expect(list).toHaveLength(1);
+    expect(list[0].id).toBe(1);
+
+    // 未缓存的课号直接返回 undefined
+    expect(resolveLesson(sanitized.books, 'cached-book', 2, sanitized.customLessons)).toBeUndefined();
+    expect(resolveLesson(sanitized.books, 'empty-book', 1, sanitized.customLessons)).toBeUndefined();
   });
 });
 

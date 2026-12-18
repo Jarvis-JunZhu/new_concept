@@ -17,6 +17,9 @@ import {
   LogOut,
   Database,
   HardDrive,
+  FileJson,
+  Square,
+  Cloud,
 } from 'lucide-react';
 import {
   KOKORO_VOICES,
@@ -50,7 +53,11 @@ import {
   type WorkbenchInitialMode,
 } from '../components/ContentWorkbenchModal';
 
-export const AdminConsolePage: React.FC = () => {
+interface AdminConsolePageProps {
+  onGoBookshelf?: () => void;
+}
+
+export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshelf }) => {
   const [adminKey, setAdminKey] = useState<string>(() => getSavedAdminKey());
   const [keyInput, setKeyInput] = useState<string>(() => getSavedAdminKey());
   const [unlocked, setUnlocked] = useState(false);
@@ -81,7 +88,9 @@ export const AdminConsolePage: React.FC = () => {
   const [migratingNce2, setMigratingNce2] = useState(false);
   const [ttsVoice, setTtsVoice] = useState<KokoroVoiceId>('bf_emma');
   const [ttsGeneratingKey, setTtsGeneratingKey] = useState<string | null>(null);
+  const [isBatchGenerating, setIsBatchGenerating] = useState(false);
   const [ttsProgressText, setTtsProgressText] = useState('');
+  const batchAbortRef = React.useRef(false);
 
   // 课文与音频工作台弹窗
   const [workbenchTarget, setWorkbenchTarget] = useState<{
@@ -308,7 +317,68 @@ export const AdminConsolePage: React.FC = () => {
     }
   };
 
+  /** 批量为当前教材所有缺少云端 R2 音频的课文生成配音（支持随时暂停） */
+  const handleBatchGenerateMissingAudio = async () => {
+    const missing = lessons.filter(
+      (l) => l.sentences.length > 0 && l.sentences.some((s) => !s.audioUrl)
+    );
+    if (missing.length === 0) return;
+
+    batchAbortRef.current = false;
+    setIsBatchGenerating(true);
+    setError(null);
+    setNotice(null);
+    let completedLessons = 0;
+
+    try {
+      for (let lIdx = 0; lIdx < missing.length; lIdx++) {
+        if (batchAbortRef.current) break;
+        const lesson = missing[lIdx];
+        setTtsGeneratingKey(`${lesson.bookId}-${lesson.id}`);
+        const updatedSentences = [];
+
+        for (let sIdx = 0; sIdx < lesson.sentences.length; sIdx++) {
+          if (batchAbortRef.current) break;
+          const s = lesson.sentences[sIdx];
+          if (s.audioUrl) {
+            updatedSentences.push(s);
+            continue;
+          }
+          setTtsProgressText(
+            `批量配音 (${lIdx + 1}/${missing.length} 课) · L${lesson.id} 第 ${sIdx + 1}/${lesson.sentences.length} 句合成并上传 R2...`
+          );
+          const blob = await synthesizeVoiceBlob(s.en, ttsVoice);
+          const url = await adminUploadAudioSlice(adminKey, blob, lesson.bookId, lesson.id, sIdx + 1);
+          updatedSentences.push({ ...s, audioUrl: url });
+        }
+
+        if (updatedSentences.length === lesson.sentences.length) {
+          await adminSaveLessons(adminKey, [{ ...lesson, sentences: updatedSentences }]);
+          completedLessons++;
+        }
+      }
+
+      if (selectedBookId) {
+        await loadLessons(adminKey, selectedBookId);
+      }
+      setNotice(
+        batchAbortRef.current
+          ? `已暂停批量配音，本次已完成 ${completedLessons} 课云端音频上传`
+          : `整册批量配音完成！共为 ${completedLessons} 课生成并上传云端 R2 音频`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '批量生成云端音频中断');
+    } finally {
+      setIsBatchGenerating(false);
+      setTtsGeneratingKey(null);
+      setTtsProgressText('');
+    }
+  };
+
   const selectedBook = books.find((b) => b.id === selectedBookId) ?? null;
+  const missingAudioLessonsCount = lessons.filter(
+    (l) => l.sentences.length > 0 && l.sentences.some((s) => !s.audioUrl)
+  ).length;
 
   if (!unlocked) {
     return (
@@ -421,6 +491,18 @@ export const AdminConsolePage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onGoBookshelf && (
+            <button
+              type="button"
+              onClick={onGoBookshelf}
+              className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-sky-400 text-sky-400"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'rgba(56,189,248,0.4)' }}
+            >
+              <Cloud className="w-4 h-4" />
+              <span>去前台勾选体验</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={migratingNce2}
@@ -589,6 +671,50 @@ export const AdminConsolePage: React.FC = () => {
                       </option>
                     ))}
                   </select>
+
+                  {missingAudioLessonsCount > 0 && !isBatchGenerating && (
+                    <button
+                      type="button"
+                      disabled={Boolean(ttsGeneratingKey)}
+                      onClick={() => void handleBatchGenerateMissingAudio()}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-emerald-400 flex items-center gap-1.5 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-45"
+                      style={{ borderColor: 'rgba(16,185,129,0.4)' }}
+                      title="自动为当前教材所有缺少音频的课文依次合成配音并上传 R2"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>批量补齐配音 ({missingAudioLessonsCount}课)</span>
+                    </button>
+                  )}
+
+                  {isBatchGenerating && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        batchAbortRef.current = true;
+                      }}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-rose-400 flex items-center gap-1 cursor-pointer bg-rose-500/10"
+                      style={{ borderColor: 'rgba(244,63,94,0.4)' }}
+                    >
+                      <Square className="w-3 h-3 fill-rose-400" />
+                      <span>暂停批量配音</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWorkbenchTarget({
+                        bookId: selectedBook.id,
+                        lessonId: (lessons[lessons.length - 1]?.id ?? 0) + 1,
+                        mode: 'json',
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-sky-400 hover:text-sky-400"
+                    style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                  >
+                    <FileJson className="w-3.5 h-3.5" />
+                    <span>JSON 批量</span>
+                  </button>
 
                   <button
                     type="button"

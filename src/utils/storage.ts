@@ -1,4 +1,8 @@
-import { DEFAULT_BOOKS, makeLessonKey } from '../config/curriculum';
+import {
+  DEFAULT_BOOKS,
+  filterCachedBooksAndLessons,
+  makeLessonKey,
+} from '../config/curriculum';
 import type { AppState, BookId, LessonData, LessonProgress, StageRecord } from '../types/lesson';
 
 export { makeLessonKey };
@@ -56,15 +60,16 @@ function normalizeStudioMode(rawMode: unknown): AppState['lastStudied']['mode'] 
 export function createInitialState(): AppState {
   const today = getTodayStr();
   return {
-    activeBook: DEFAULT_BOOKS[1]?.id ?? DEFAULT_BOOKS[0].id,
-    books: DEFAULT_BOOKS.map((b) => ({ ...b, stages: b.stages.map((s) => ({ ...s })) })),
+    // 严格遵循云端按需勾选原则：初始不预置任何未缓存的空壳教材
+    activeBook: '',
+    books: [],
     theme: 'dark',
     accent: 'en-GB',
     voiceId: 'bf_emma',
     speechRate: 1.0,
     soundFxEnabled: true,
     lastStudied: {
-      bookId: DEFAULT_BOOKS[1]?.id ?? DEFAULT_BOOKS[0].id,
+      bookId: '',
       lessonId: 1,
       mode: 'warmup',
     },
@@ -100,17 +105,25 @@ export function loadAppState(): AppState {
         mergedStats.todayDate = today;
       }
 
-      const books =
-        Array.isArray(parsed.books) && parsed.books.length > 0 ? parsed.books : base.books;
+      const rawBooks = Array.isArray(parsed.books) ? parsed.books : [];
+      const sanitized = filterCachedBooksAndLessons(rawBooks, parsed.customLessons ?? {});
+      const books = sanitized.books;
+      const activeBook =
+        parsed.activeBook && books.some((b) => b.id === parsed.activeBook)
+          ? parsed.activeBook
+          : books[0]?.id ?? '';
 
       return {
         ...base,
         ...parsed,
         books,
-        activeBook: parsed.activeBook ?? books[0].id,
+        activeBook,
         lastStudied: parsed.lastStudied
           ? {
               ...parsed.lastStudied,
+              bookId: books.some((b) => b.id === parsed.lastStudied?.bookId)
+                ? parsed.lastStudied.bookId
+                : activeBook,
               mode: normalizeStudioMode(parsed.lastStudied.mode),
             }
           : base.lastStudied,
@@ -119,7 +132,7 @@ export function loadAppState(): AppState {
         speakingBestScores: parsed.speakingBestScores ?? {},
         mistakes: Array.isArray(parsed.mistakes) ? parsed.mistakes : [],
         savedWords: Array.isArray(parsed.savedWords) ? parsed.savedWords : [],
-        customLessons: parsed.customLessons ?? {},
+        customLessons: sanitized.customLessons,
       };
     }
 
@@ -157,9 +170,19 @@ export function loadAppState(): AppState {
 
       const oldLast = legacy.lastStudied as { bookId?: unknown; lessonId?: number; mode?: AppState['lastStudied']['mode'] } | undefined;
 
+      const sanitizedV2 = filterCachedBooksAndLessons(
+        DEFAULT_BOOKS.map((b) => ({ ...b, stages: b.stages.map((s) => ({ ...s })) })),
+        migratedCustom
+      );
+      const v2Active =
+        sanitizedV2.books.find((b) => b.id === normalizeLegacyBookId(legacy.activeBook))?.id ??
+        sanitizedV2.books[0]?.id ??
+        '';
+
       return {
         ...base,
-        activeBook: normalizeLegacyBookId(legacy.activeBook),
+        books: sanitizedV2.books,
+        activeBook: v2Active,
         theme: (legacy.theme as AppState['theme']) ?? base.theme,
         accent: (legacy.accent as AppState['accent']) ?? base.accent,
         voiceId: (legacy.voiceId as AppState['voiceId']) ?? base.voiceId,
@@ -167,14 +190,14 @@ export function loadAppState(): AppState {
         soundFxEnabled: (legacy.soundFxEnabled as boolean) ?? true,
         lastStudied: oldLast
           ? {
-              bookId: normalizeLegacyBookId(oldLast.bookId),
+              bookId: v2Active,
               lessonId: oldLast.lessonId ?? 1,
               mode: normalizeStudioMode(oldLast.mode),
             }
           : base.lastStudied,
         progress: migratedProgress,
         speakingBestScores: migratedSpeak,
-        customLessons: migratedCustom,
+        customLessons: sanitizedV2.customLessons,
         mistakes: Array.isArray(legacy.mistakes)
           ? legacy.mistakes.map((m: Record<string, unknown>) => ({
               ...m,

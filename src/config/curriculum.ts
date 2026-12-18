@@ -110,78 +110,98 @@ const DEFAULT_LESSON_MAP: Record<string, LessonData> = Object.fromEntries(
   DEFAULT_LESSONS.map((l) => [makeLessonKey(l.bookId, l.id), l])
 );
 
+const EMPTY_FALLBACK_BOOK: BookMeta = {
+  id: '',
+  shortName: '未加载教材',
+  name: '尚未加载云端教材',
+  enName: '',
+  totalLessons: 0,
+  description: '',
+  stages: [],
+};
+
 export function findBookMeta(books: BookMeta[], bookId: BookId): BookMeta {
-  return books.find((b) => b.id === bookId) ?? books[0] ?? DEFAULT_BOOKS[0];
+  if (!bookId) return books[0] ?? EMPTY_FALLBACK_BOOK;
+  return (
+    books.find((b) => b.id === bookId) ??
+    DEFAULT_BOOKS.find((b) => b.id === bookId) ??
+    books[0] ??
+    { ...EMPTY_FALLBACK_BOOK, id: bookId, shortName: bookId }
+  );
 }
 
+export function isValidCachedLesson(lesson: LessonData | undefined | null): lesson is LessonData {
+  return Boolean(
+    lesson &&
+      lesson.isPlayable &&
+      Array.isArray(lesson.sentences) &&
+      lesson.sentences.length > 0
+  );
+}
+
+/**
+ * 严格校验本地缓存：只保留本地确实缓存了至少 1 篇有效课文的教材，并清理无归属孤儿课文。
+ * 确保「未从云端勾选并缓存到本地的教材与课文绝不显示」。
+ */
+export function filterCachedBooksAndLessons(
+  books: BookMeta[],
+  cachedLessons?: Record<string, LessonData>
+): { books: BookMeta[]; customLessons: Record<string, LessonData> } {
+  const rawLessons = cachedLessons ?? {};
+  const validCountByBook = new Map<BookId, number>();
+
+  Object.values(rawLessons).forEach((lesson) => {
+    if (isValidCachedLesson(lesson)) {
+      validCountByBook.set(lesson.bookId, (validCountByBook.get(lesson.bookId) ?? 0) + 1);
+    }
+  });
+
+  const validBooks = books.filter((b) => b && (validCountByBook.get(b.id) ?? 0) > 0);
+  const validBookIds = new Set(validBooks.map((b) => b.id));
+
+  const cleanLessons: Record<string, LessonData> = {};
+  Object.values(rawLessons).forEach((lesson) => {
+    if (isValidCachedLesson(lesson) && validBookIds.has(lesson.bookId)) {
+      cleanLessons[makeLessonKey(lesson.bookId, lesson.id)] = lesson;
+    }
+  });
+
+  return {
+    books: validBooks,
+    customLessons: cleanLessons,
+  };
+}
+
+/**
+ * 仅解析本地已真实缓存的可学课文；无缓存时返回 undefined（绝不伪造空壳占位课）
+ */
 export function resolveLesson(
   books: BookMeta[],
   bookId: BookId,
   lessonId: number,
   customLessons?: Record<string, LessonData>
 ): LessonData | undefined {
+  if (!bookId || !books.some((b) => b.id === bookId)) return undefined;
   const key = makeLessonKey(bookId, lessonId);
-  if (customLessons && customLessons[key]) {
-    return customLessons[key];
-  }
-  if (DEFAULT_LESSON_MAP[key]) {
-    return DEFAULT_LESSON_MAP[key];
-  }
-  const book = books.find((b) => b.id === bookId);
-  if (!book || lessonId < 1 || lessonId > book.totalLessons) return undefined;
-
-  const stage =
-    book.stages.find((s) => lessonId >= s.range[0] && lessonId <= s.range[1]) ?? book.stages[0];
-
-  return {
-    bookId,
-    id: lessonId,
-    unit: stage?.unit ?? 1,
-    title: `Lesson ${lessonId}`,
-    zhTitle: `第 ${lessonId} 课（点击导入文章内容）`,
-    grammarFocus: ['待导入课文'],
-    isPlayable: false,
-    sentences: [],
-    grammarClozes: [],
-    syntaxOrders: [],
-  };
+  const found = customLessons?.[key] ?? DEFAULT_LESSON_MAP[key];
+  return isValidCachedLesson(found) ? found : undefined;
 }
 
 /**
- * 动态生成某本教材的全部课表（基于配置的 totalLessons + 自定义/默认课文叠加）
+ * 获取某本已加载教材在本地真实缓存的全部可学课文（按课号升序，不生成未缓存占位课）
  */
 export function getLessonsForBook(
   book: BookMeta,
   customLessons?: Record<string, LessonData>
 ): LessonData[] {
+  if (!book || !book.id || !customLessons) return [];
   const list: LessonData[] = [];
-  for (let i = 1; i <= book.totalLessons; i++) {
-    const key = makeLessonKey(book.id, i);
-    const custom = customLessons?.[key];
-    if (custom) {
-      list.push(custom);
-      continue;
+  Object.values(customLessons).forEach((lesson) => {
+    if (lesson && lesson.bookId === book.id && isValidCachedLesson(lesson)) {
+      list.push(lesson);
     }
-    const preset = DEFAULT_LESSON_MAP[key];
-    if (preset) {
-      list.push(preset);
-      continue;
-    }
-    const stage =
-      book.stages.find((s) => i >= s.range[0] && i <= s.range[1]) ?? book.stages[0];
-    list.push({
-      bookId: book.id,
-      id: i,
-      unit: stage?.unit ?? 1,
-      title: `Lesson ${i}`,
-      zhTitle: `第 ${i} 课（点击导入文章内容）`,
-      grammarFocus: ['待导入课文'],
-      isPlayable: false,
-      sentences: [],
-      grammarClozes: [],
-      syntaxOrders: [],
-    });
-  }
+  });
+  list.sort((a, b) => a.id - b.id);
   return list;
 }
 

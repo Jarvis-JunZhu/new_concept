@@ -1,18 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AppShell, type ShellTab } from './components/AppShell';
 import { HomePage } from './pages/HomePage';
 import { LibraryPage } from './pages/LibraryPage';
 import { ReviewHubPage } from './pages/ReviewHubPage';
 import { LessonStudioPage } from './pages/LessonStudioPage';
+import { CloudCatalogModal } from './components/CloudCatalogModal';
+import type { CloudSelectionApplyPayload } from './components/CloudBookPicker';
+import { AdminConsolePage } from './pages/AdminConsolePage';
 import {
-  ContentWorkbenchModal,
-  type WorkbenchInitialMode,
-} from './components/ContentWorkbenchModal';
-import { BookConfigModal } from './components/BookConfigModal';
-import {
-  DEFAULT_BOOKS,
-  buildExportCurriculumConfig,
+  filterCachedBooksAndLessons,
   findBookMeta,
+  getAllReadyLessons,
+  getLessonsForBook,
   makeLessonKey,
   resolveLesson,
 } from './config/curriculum';
@@ -21,7 +20,6 @@ import {
   type AppState,
   type BookId,
   type BookMeta,
-  type CurriculumConfig,
   type KokoroVoiceId,
   type LessonData,
   type MistakeRecord,
@@ -44,8 +42,7 @@ import {
 import { subscribeAudioCacheCount } from './utils/audioCache';
 import { setSoundFxEnabled } from './utils/soundFx';
 import { getLessonProgressSummary } from './utils/progressStats';
-import { CloudCatalogModal } from './components/CloudCatalogModal';
-import { AdminConsolePage } from './pages/AdminConsolePage';
+import { fetchCloudBookBundle } from './utils/cloudApi';
 
 export const App: React.FC = () => {
   const [state, setState] = useState<AppState>(() => loadAppState());
@@ -54,19 +51,10 @@ export const App: React.FC = () => {
     lesson: LessonData;
     mode: StudioMode;
   } | null>(null);
-  const [importTarget, setImportTarget] = useState<{
-    bookId: BookId;
-    lessonId: number;
-    editingLesson?: LessonData;
-    initialMode?: WorkbenchInitialMode;
-  } | null>(null);
   const [audioRevision, setAudioRevision] = useState<number>(0);
   const [studioSettingsOpen, setStudioSettingsOpen] = useState<boolean>(false);
   const [cloudCatalogOpen, setCloudCatalogOpen] = useState<boolean>(false);
-  const [bookConfigTarget, setBookConfigTarget] = useState<{
-    open: boolean;
-    editingBook?: BookMeta;
-  }>({ open: false });
+  const [syncingBookId, setSyncingBookId] = useState<BookId | null>(null);
 
   const [modelState, setModelState] = useState<KokoroModelState>(() => getModelState());
   const [cachedAudioCount, setCachedAudioCount] = useState<number>(0);
@@ -86,9 +74,21 @@ export const App: React.FC = () => {
     saveAppState(state);
   }, [state]);
 
-  const dueReviewCount = Object.values(state.progress).filter((p) =>
-    isDueForReview(p.nextReviewAt)
-  ).length;
+  const allCachedLessons = useMemo(
+    () => getAllReadyLessons(state.books, state.customLessons),
+    [state.books, state.customLessons]
+  );
+
+  // 仅统计当前本地已勾选缓存教材中的到期复习数，确保角标与列表完全一致
+  const dueReviewCount = useMemo(
+    () =>
+      Object.values(state.progress).filter(
+        (p) =>
+          isDueForReview(p.nextReviewAt) &&
+          Boolean(resolveLesson(state.books, p.bookId, p.lessonId, state.customLessons))
+      ).length,
+    [state.progress, state.books, state.customLessons]
+  );
   const reviewBadgeCount = dueReviewCount + state.mistakes.length;
 
   const updateDailyStats = (prevStats: AppState['stats'], dictatedWords = 0): AppState['stats'] => {
@@ -101,8 +101,7 @@ export const App: React.FC = () => {
       ? prevStats.streakDays + 1
       : 1;
 
-    const todayCompleted =
-      prevStats.todayDate === today ? prevStats.todayCompleted + 1 : 1;
+    const todayCompleted = prevStats.todayDate === today ? prevStats.todayCompleted + 1 : 1;
 
     return {
       ...prevStats,
@@ -115,6 +114,7 @@ export const App: React.FC = () => {
   };
 
   const handleStartLesson = (lesson: LessonData, mode: StudioMode = 'warmup') => {
+    if (!lesson.sentences || lesson.sentences.length === 0) return;
     stopAudio();
     setStudioSession({ lesson, mode });
     setState((prev) => ({
@@ -271,191 +271,142 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleImportLessons = (lessons: LessonData[]) => {
-    setState((prev) => {
-      const nextCustom = { ...prev.customLessons };
-      const nextProgress = { ...prev.progress };
-      const nextBooks = prev.books.map((b) => ({ ...b }));
-
-      lessons.forEach((l) => {
-        const key = makeLessonKey(l.bookId, l.id);
-        nextCustom[key] = l;
-        const currP = nextProgress[key] ?? createInitialLessonProgress(l.bookId, l.id, true);
-        nextProgress[key] = { ...currP, unlocked: true };
-
-        // 若导入课号超过教材当前总课数，自动扩容
-        const bookIdx = nextBooks.findIndex((b) => b.id === l.bookId);
-        if (bookIdx !== -1 && l.id > nextBooks[bookIdx].totalLessons) {
-          nextBooks[bookIdx].totalLessons = l.id;
-        }
-      });
-
-      return {
-        ...prev,
-        books: nextBooks,
-        activeBook: lessons[0]?.bookId ?? prev.activeBook,
-        customLessons: nextCustom,
-        progress: nextProgress,
-      };
-    });
-
-    setStudioSession((curr) => {
-      if (!curr) return curr;
-      const updated = lessons.find(
-        (l) => l.bookId === curr.lesson.bookId && l.id === curr.lesson.id
-      );
-      return updated ? { ...curr, lesson: updated } : curr;
-    });
-  };
-
-  const handleDeleteCustomLesson = (bookId: BookId, lessonId: number) => {
-    const key = makeLessonKey(bookId, lessonId);
-    setState((prev) => {
-      const nextCustom = { ...prev.customLessons };
-      delete nextCustom[key];
-      return {
-        ...prev,
-        customLessons: nextCustom,
-      };
-    });
-
-    setStudioSession((curr) => {
-      if (!curr || curr.lesson.bookId !== bookId || curr.lesson.id !== lessonId) return curr;
-      const fallback = resolveLesson(state.books, bookId, lessonId);
-      return fallback && fallback.isPlayable ? { ...curr, lesson: fallback } : null;
-    });
-  };
-
-  // ======================== 教材配置增删改与整包导入导出 ========================
-  const handleSaveBook = (book: BookMeta, isNew: boolean) => {
-    setState((prev) => {
-      const nextBooks = isNew
-        ? [...prev.books, book]
-        : prev.books.map((b) => (b.id === book.id ? book : b));
-      return {
-        ...prev,
-        books: nextBooks,
-        activeBook: book.id,
-      };
-    });
-  };
-
-  const handleDeleteBook = (bookId: BookId) => {
-    setState((prev) => {
-      const nextBooks = prev.books.filter((b) => b.id !== bookId);
-      if (nextBooks.length === 0) return prev;
-      return {
-        ...prev,
-        books: nextBooks,
-        activeBook: prev.activeBook === bookId ? nextBooks[0].id : prev.activeBook,
-      };
-    });
-  };
-
-  const handleExportCurriculum = () => {
-    const config = buildExportCurriculumConfig(state.books, state.customLessons);
-    const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `echostudio-curriculum-${getTodayStr()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleImportCurriculum = (config: CurriculumConfig, replaceAll: boolean) => {
-    setState((prev) => {
-      const mergedBooks = replaceAll
-        ? config.books
-        : [
-            ...prev.books.filter((b) => !config.books.some((nb) => nb.id === b.id)),
-            ...config.books,
-          ];
-      const nextCustom = replaceAll ? {} : { ...prev.customLessons };
-      config.lessons.forEach((l) => {
-        nextCustom[makeLessonKey(l.bookId, l.id)] = l;
-      });
-      return {
-        ...prev,
-        books: mergedBooks,
-        activeBook: config.books[0]?.id ?? mergedBooks[0]?.id ?? prev.activeBook,
-        customLessons: nextCustom,
-      };
-    });
-  };
-
-  const handleApplyCloudSelection = (payload: {
-    selectedBookIds: BookId[];
-    fetchedBundles: Array<{ book: BookMeta; lessons: LessonData[] }>;
-  }) => {
+  /** 应用用户在云端书城的勾选结果：仅保留已勾选且有真实缓存课文的教材 */
+  const handleApplyCloudSelection = (payload: CloudSelectionApplyPayload) => {
     const selectedSet = new Set(payload.selectedBookIds);
     setState((prev) => {
       const nextBooksMap = new Map<BookId, BookMeta>();
       prev.books.forEach((b) => {
         if (selectedSet.has(b.id)) nextBooksMap.set(b.id, b);
       });
-      const nextCustom = { ...prev.customLessons };
 
-      // 清理被取消勾选的云端教材的本地课文缓存（保留学习记录）
-      Object.keys(nextCustom).forEach((k) => {
-        if (!selectedSet.has(nextCustom[k].bookId)) {
-          delete nextCustom[k];
+      const nextCustom: Record<string, LessonData> = {};
+      Object.entries(prev.customLessons).forEach(([k, l]) => {
+        if (l && selectedSet.has(l.bookId)) {
+          nextCustom[k] = l;
         }
       });
 
       payload.fetchedBundles.forEach(({ book, lessons }) => {
+        if (!selectedSet.has(book.id)) return;
         nextBooksMap.set(book.id, book);
+        // 先清空该教材旧课文，再用云端最新课文覆盖，确保与云端完全一致
+        Object.keys(nextCustom).forEach((k) => {
+          if (nextCustom[k]?.bookId === book.id) {
+            delete nextCustom[k];
+          }
+        });
         lessons.forEach((l) => {
-          nextCustom[makeLessonKey(l.bookId, l.id)] = l;
+          nextCustom[makeLessonKey(l.bookId, l.id)] = {
+            ...l,
+            isPlayable: true,
+          };
         });
       });
 
-      const mergedBooks = Array.from(nextBooksMap.values());
-      const finalBooks = mergedBooks.length > 0 ? mergedBooks : prev.books;
+      const sanitized = filterCachedBooksAndLessons(
+        Array.from(nextBooksMap.values()),
+        nextCustom
+      );
+      const finalBooks = sanitized.books;
+      const nextActiveBook = finalBooks.some((b) => b.id === prev.activeBook)
+        ? prev.activeBook
+        : finalBooks[0]?.id ?? '';
 
       return {
         ...prev,
         books: finalBooks,
-        activeBook: selectedSet.has(prev.activeBook)
-          ? prev.activeBook
-          : finalBooks[0]?.id ?? prev.activeBook,
-        customLessons: nextCustom,
+        activeBook: nextActiveBook,
+        lastStudied: finalBooks.some((b) => b.id === prev.lastStudied.bookId)
+          ? prev.lastStudied
+          : {
+              bookId: nextActiveBook,
+              lessonId: 1,
+              mode: 'warmup',
+            },
+        customLessons: sanitized.customLessons,
       };
     });
+    setAudioRevision((r) => r + 1);
   };
 
-  const handleResetDefaultBooks = () => {
-    setState((prev) => ({
-      ...prev,
-      books: DEFAULT_BOOKS.map((b) => ({ ...b, stages: b.stages.map((s) => ({ ...s })) })),
-      activeBook: DEFAULT_BOOKS[0].id,
-    }));
+  /** 一键从云端同步刷新单本已加载教材的最新课文与音频 URL */
+  const handleSyncBookFromCloud = async (bookId: BookId) => {
+    setSyncingBookId(bookId);
+    try {
+      const res = await fetchCloudBookBundle(bookId);
+      const validLessons = (res.lessons ?? []).filter(
+        (l) => Array.isArray(l.sentences) && l.sentences.length > 0
+      );
+      if (validLessons.length === 0) {
+        alert('该教材在云端暂无可用课文');
+        return;
+      }
+      setState((prev) => {
+        const updatedBook: BookMeta = {
+          id: res.book.id,
+          shortName: res.book.shortName,
+          name: res.book.name,
+          enName: res.book.enName,
+          totalLessons: res.book.totalLessons,
+          description: res.book.description,
+          stages: res.book.stages,
+        };
+        const nextBooks = prev.books.some((b) => b.id === bookId)
+          ? prev.books.map((b) => (b.id === bookId ? updatedBook : b))
+          : [...prev.books, updatedBook];
+
+        const nextCustom = { ...prev.customLessons };
+        Object.keys(nextCustom).forEach((k) => {
+          if (nextCustom[k]?.bookId === bookId) delete nextCustom[k];
+        });
+        validLessons.forEach((l) => {
+          nextCustom[makeLessonKey(l.bookId, l.id)] = { ...l, isPlayable: true };
+        });
+
+        const sanitized = filterCachedBooksAndLessons(nextBooks, nextCustom);
+        return {
+          ...prev,
+          books: sanitized.books,
+          customLessons: sanitized.customLessons,
+        };
+      });
+      setAudioRevision((r) => r + 1);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '同步云端更新失败');
+    } finally {
+      setSyncingBookId(null);
+    }
   };
 
-  const openEditLessonModal = (lesson: LessonData, initialMode: WorkbenchInitialMode = 'text') => {
-    setImportTarget({
-      bookId: lesson.bookId,
-      lessonId: lesson.id,
-      editingLesson: lesson,
-      initialMode,
-    });
-  };
-
-  const openImportModal = (bookId: BookId, targetLessonId?: number) => {
-    if (targetLessonId) {
-      setImportTarget({ bookId, lessonId: targetLessonId });
+  /** 从本地书架卸载单本已缓存教材（保留学习进度、生词与错题） */
+  const handleUnloadLocalBook = (bookId: BookId) => {
+    const book = state.books.find((b) => b.id === bookId);
+    if (
+      !window.confirm(
+        `确定将《${book?.shortName ?? bookId}》从本地缓存书架中移出吗？（你的学习进度与生词记录仍会保留，随时可重新从云端书城勾选加载）`
+      )
+    ) {
       return;
     }
-    const bookMeta = findBookMeta(state.books, bookId);
-    let nextId = 1;
-    for (let i = 1; i <= bookMeta.totalLessons; i++) {
-      const found = resolveLesson(state.books, bookId, i, state.customLessons);
-      if (found && !found.isPlayable) {
-        nextId = i;
-        break;
-      }
-    }
-    setImportTarget({ bookId, lessonId: nextId });
+    setState((prev) => {
+      const nextBooks = prev.books.filter((b) => b.id !== bookId);
+      const nextCustom = { ...prev.customLessons };
+      Object.keys(nextCustom).forEach((k) => {
+        if (nextCustom[k]?.bookId === bookId) delete nextCustom[k];
+      });
+      const sanitized = filterCachedBooksAndLessons(nextBooks, nextCustom);
+      const nextActive = sanitized.books.some((b) => b.id === prev.activeBook)
+        ? prev.activeBook
+        : sanitized.books[0]?.id ?? '';
+
+      return {
+        ...prev,
+        books: sanitized.books,
+        activeBook: nextActive,
+        customLessons: sanitized.customLessons,
+      };
+    });
   };
 
   const handleExportData = () => {
@@ -474,10 +425,16 @@ export const App: React.FC = () => {
       try {
         const parsed = JSON.parse(String(reader.result)) as AppState;
         if (parsed && parsed.stats) {
+          const sanitized = filterCachedBooksAndLessons(
+            Array.isArray(parsed.books) ? parsed.books : [],
+            parsed.customLessons ?? {}
+          );
           setState((prev) => ({
             ...prev,
             ...parsed,
-            books: Array.isArray(parsed.books) && parsed.books.length > 0 ? parsed.books : prev.books,
+            books: sanitized.books,
+            activeBook: sanitized.books[0]?.id ?? '',
+            customLessons: sanitized.customLessons,
           }));
         }
       } catch {
@@ -486,6 +443,19 @@ export const App: React.FC = () => {
     };
     reader.readAsText(file);
   };
+
+  // 计算当前学习台课文的上一课与下一课（仅限本地已缓存课文）
+  const studioNeighbors = useMemo(() => {
+    if (!studioSession) return { prevLesson: null, nextLesson: null };
+    const book = state.books.find((b) => b.id === studioSession.lesson.bookId);
+    if (!book) return { prevLesson: null, nextLesson: null };
+    const list = getLessonsForBook(book, state.customLessons);
+    const idx = list.findIndex((l) => l.id === studioSession.lesson.id);
+    return {
+      prevLesson: idx > 0 ? list[idx - 1] : null,
+      nextLesson: idx !== -1 && idx + 1 < list.length ? list[idx + 1] : null,
+    };
+  }, [studioSession, state.books, state.customLessons]);
 
   return (
     <AppShell
@@ -515,8 +485,11 @@ export const App: React.FC = () => {
       }}
       modelState={modelState}
       cachedAudioCount={cachedAudioCount}
+      cachedBookCount={state.books.length}
+      cachedLessonCount={allCachedLessons.length}
       stats={state.stats}
       reviewBadgeCount={reviewBadgeCount}
+      onOpenCloudCatalog={() => setCloudCatalogOpen(true)}
       onExportData={handleExportData}
       onImportData={handleImportData}
       externalSettingsOpen={studioSettingsOpen}
@@ -526,6 +499,8 @@ export const App: React.FC = () => {
         <LessonStudioPage
           bookMeta={findBookMeta(state.books, studioSession.lesson.bookId)}
           lesson={studioSession.lesson}
+          prevLesson={studioNeighbors.prevLesson}
+          nextLesson={studioNeighbors.nextLesson}
           initialMode={studioSession.mode}
           voiceId={state.voiceId}
           accent={state.accent}
@@ -552,8 +527,8 @@ export const App: React.FC = () => {
             stopAudio();
             setStudioSession(null);
           }}
+          onNavigateLesson={(target) => handleStartLesson(target, 'warmup')}
           onOpenSettings={() => setStudioSettingsOpen(true)}
-          onOpenWorkbench={(tab) => openEditLessonModal(studioSession.lesson, tab)}
           onMarkStepCompleted={(stepMode) =>
             handleMarkStudioStep(studioSession.lesson.bookId, studioSession.lesson.id, stepMode)
           }
@@ -584,9 +559,9 @@ export const App: React.FC = () => {
           stats={state.stats}
           onStartLesson={handleStartLesson}
           onGoLibrary={() => setActiveTab('library')}
-          onOpenImport={openImportModal}
-          onEditLesson={openEditLessonModal}
           onOpenCloudCatalog={() => setCloudCatalogOpen(true)}
+          onApplyCloudSelection={handleApplyCloudSelection}
+          onGoAdmin={() => setActiveTab('admin')}
         />
       ) : activeTab === 'library' ? (
         <LibraryPage
@@ -596,14 +571,21 @@ export const App: React.FC = () => {
           progressMap={state.progress}
           speakingBestScores={state.speakingBestScores}
           customLessons={state.customLessons}
+          syncingBookId={syncingBookId}
           onStartLesson={handleStartLesson}
-          onOpenImport={openImportModal}
-          onEditLesson={openEditLessonModal}
-          onOpenBookConfig={(book) => setBookConfigTarget({ open: true, editingBook: book })}
           onOpenCloudCatalog={() => setCloudCatalogOpen(true)}
+          onApplyCloudSelection={handleApplyCloudSelection}
+          onSyncBookFromCloud={(bookId) => void handleSyncBookFromCloud(bookId)}
+          onUnloadLocalBook={handleUnloadLocalBook}
+          onGoAdmin={() => setActiveTab('admin')}
         />
       ) : activeTab === 'admin' ? (
-        <AdminConsolePage />
+        <AdminConsolePage
+          onGoBookshelf={() => {
+            setActiveTab('library');
+            setCloudCatalogOpen(true);
+          }}
+        />
       ) : (
         <ReviewHubPage
           books={state.books}
@@ -633,41 +615,13 @@ export const App: React.FC = () => {
         />
       )}
 
-      {importTarget !== null && (
-        <ContentWorkbenchModal
-          books={state.books}
-          initialBookId={importTarget.bookId}
-          initialLessonId={importTarget.lessonId}
-          initialMode={importTarget.initialMode}
-          editingLesson={importTarget.editingLesson}
-          isCustomLesson={Boolean(
-            state.customLessons[makeLessonKey(importTarget.bookId, importTarget.lessonId)]
-          )}
-          onClose={() => setImportTarget(null)}
-          onSaveLessons={handleImportLessons}
-          onDeleteCustom={handleDeleteCustomLesson}
-          onAudioChanged={() => setAudioRevision((r) => r + 1)}
-        />
-      )}
-
       {cloudCatalogOpen && (
         <CloudCatalogModal
           installedBooks={state.books}
+          cachedLessons={state.customLessons}
           onClose={() => setCloudCatalogOpen(false)}
+          onGoAdmin={() => setActiveTab('admin')}
           onApplySelection={handleApplyCloudSelection}
-        />
-      )}
-
-      {bookConfigTarget.open && (
-        <BookConfigModal
-          books={state.books}
-          editingBook={bookConfigTarget.editingBook}
-          onClose={() => setBookConfigTarget({ open: false })}
-          onSaveBook={handleSaveBook}
-          onDeleteBook={handleDeleteBook}
-          onExportCurriculum={handleExportCurriculum}
-          onImportCurriculum={handleImportCurriculum}
-          onResetDefaultBooks={handleResetDefaultBooks}
         />
       )}
     </AppShell>
