@@ -427,3 +427,18 @@ describe('parseLrcContent LRC 字幕解析引擎', () => {
     });
   });
 });
+
+describe('数字等价比对兼容（1 与 one、5,000 与 five thousand）', () => {
+  it('听写比对应将 1 与 one、5,000 与 five thousand 视为完全匹配', () => {
+    const r1 = diffSentence('I have 1 apple.', 'I have one apple.');
+    expect(r1.isExactMatch).toBe(true);
+    expect(r1.accuracy).toBe(100);
+
+    const r2 = diffSentence('Things happened 5,000 years ago.', 'Things happened five thousand years ago.');
+    expect(r2.isExactMatch).toBe(true);
+    expect(r2.accuracy).toBe(100);
+
+    const r3 = diffSentence('She was the first student.', 'She was the 1st student.');
+    expect(r3.isExactMatch).toBe(true);
+  });
+});

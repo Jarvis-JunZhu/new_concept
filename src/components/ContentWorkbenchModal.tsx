@@ -163,6 +163,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
 
   const audioFileInputRef = useRef<HTMLInputElement>(null);
   const lrcFileInputRef = useRef<HTMLInputElement>(null);
+  const textLrcFileInputRef = useRef<HTMLInputElement>(null);
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
   const enTextareaRef = useRef<HTMLTextAreaElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -422,6 +423,28 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     });
     replaceAudioRows(next);
     return next.length;
+  };
+
+  const handleLoadLrcAsArticle = async (file: File) => {
+    setError(null);
+    try {
+      const text = await readLrcFileText(file);
+      const parsed = parseLrcContent(text);
+      if (parsed.segments.length === 0) {
+        setError('LRC 文件中未解析出有效句子内容');
+        return;
+      }
+      if (parsed.title && !title.trim()) {
+        setTitle(parsed.title);
+      }
+      setEnText(parsed.segments.map((s) => s.en).join('\n'));
+      const hasAnyZh = parsed.segments.some((s) => s.zh.trim().length > 0);
+      if (hasAnyZh) {
+        setZhText(parsed.segments.map((s) => s.zh).join('\n'));
+      }
+    } catch {
+      setError('读取 LRC 文件失败，请确认文件格式正确');
+    }
   };
 
   const handleUploadLrcFile = async (file: File) => {
@@ -956,13 +979,35 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 style={{ borderColor: 'var(--border-color)' }}
               >
                 <div className="flex-1 flex flex-col min-h-48">
-                  <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
                     <label className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
                       英文正文（自动按句号/问号/感叹号断句）
                     </label>
-                    <span className="text-[11px] font-mono-code text-sky-400">
-                      已识别 {previewEnSentences.length} 句
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => textLrcFileInputRef.current?.click()}
+                        className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold text-violet-400 flex items-center gap-1 cursor-pointer hover:bg-violet-500/10"
+                        style={{ borderColor: 'rgba(139,92,246,0.4)' }}
+                      >
+                        <FileText className="w-3 h-3" />
+                        <span>从 .lrc 加载文章</span>
+                      </button>
+                      <input
+                        ref={textLrcFileInputRef}
+                        type="file"
+                        accept=".lrc,.txt"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleLoadLrcAsArticle(f);
+                          e.target.value = '';
+                        }}
+                      />
+                      <span className="text-[11px] font-mono-code text-sky-400">
+                        已识别 {previewEnSentences.length} 句
+                      </span>
+                    </div>
                   </div>
                   <textarea
                     ref={enTextareaRef}

@@ -96,6 +96,7 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
   const recognizerRef = useRef<{ start: () => void; stop: () => void } | null>(null);
   const transcriptRef = useRef('');
   const userAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sentenceRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const recordingsRef = useRef(lastRecordings);
   recordingsRef.current = lastRecordings;
   const reportsRef = useRef(sentenceReports);
@@ -206,6 +207,9 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
       setMicError(null);
       setLiveTranscript('');
       transcriptRef.current = '';
+      window.setTimeout(() => {
+        sentenceRefs.current[idx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
 
       try {
         const rec = new VoiceRecorder();
@@ -466,39 +470,6 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
           </div>
         )}
 
-        {/* 正在录音的实时声波反馈条 */}
-        {isRecording && (
-          <div
-            className="p-4 rounded-xl border space-y-2.5 animate-pop-in"
-            style={{
-              backgroundColor: 'var(--bg-card)',
-              borderColor: 'rgba(16,185,129,0.5)',
-            }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold">
-                <Mic className="w-4 h-4 animate-pulse" />
-                <span>正在录制第 {activeIdx + 1} 句 · 请大声朗读下方高亮句子</span>
-              </div>
-              <div className="flex items-center gap-1 h-5">
-                {micSpectrum.map((v, i) => (
-                  <span
-                    key={i}
-                    className="w-1 rounded-full bg-emerald-400 transition-all duration-75"
-                    style={{ height: `${Math.round(5 + v * 16)}px` }}
-                  />
-                ))}
-              </div>
-            </div>
-            <div className="text-base font-semibold">{sentences[activeIdx]?.en}</div>
-            {liveTranscript && (
-              <div className="text-xs font-mono-code text-emerald-300/90">
-                实时识别：&ldquo;{liveTranscript}&rdquo;
-              </div>
-            )}
-          </div>
-        )}
-
         {/* 双语切换与引导说明 */}
         <div
           className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs"
@@ -677,13 +648,13 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
         </div>
       )}
 
-      {/* 点词即读浮条 */}
+      {/* 点词即读固定悬浮胶囊（不挤压列表、消除视线跳跃） */}
       {selectedWordPopup && (
         <div
-          className="p-3.5 rounded-2xl border flex items-center justify-between gap-3 animate-pop-in"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(92vw,420px)] px-4 py-3 rounded-2xl border shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 animate-pop-in"
           style={{
-            backgroundColor: 'rgba(56, 189, 248, 0.1)',
-            borderColor: 'rgba(56, 189, 248, 0.35)',
+            backgroundColor: 'rgba(15, 23, 42, 0.92)',
+            borderColor: 'rgba(56, 189, 248, 0.45)',
           }}
         >
           <div className="flex items-center gap-3">
@@ -744,6 +715,9 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
           return (
             <div
               key={s.id}
+              ref={(el) => {
+                sentenceRefs.current[idx] = el;
+              }}
               onClick={() => setActiveIdx(idx)}
               className={`p-4 rounded-2xl border transition ${
                 isCurrRec
@@ -818,6 +792,64 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
                   {bilingualView !== 'en' && (
                     <div className="text-xs sm:text-sm" style={{ color: 'var(--text-secondary)' }}>
                       {s.zh}
+                    </div>
+                  )}
+
+                  {/* 当前句原地录音实时声波与识别反馈 */}
+                  {isCurrRec && (
+                    <div
+                      className="mt-2 p-3 rounded-xl border space-y-1.5 animate-pop-in"
+                      style={{
+                        backgroundColor: 'var(--bg-card)',
+                        borderColor: 'rgba(16,185,129,0.5)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-1.5 text-emerald-400 font-bold">
+                          <Mic className="w-3.5 h-3.5 animate-pulse" />
+                          <span>正在录音，请大声朗读本句...</span>
+                        </span>
+                        <div className="flex items-center gap-1 h-4">
+                          {micSpectrum.map((v, i) => (
+                            <span
+                              key={i}
+                              className="w-1 rounded-full bg-emerald-400 transition-all duration-75"
+                              style={{ height: `${Math.round(4 + v * 12)}px` }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                      {liveTranscript && (
+                        <div className="text-xs font-mono-code text-emerald-300/90">
+                          实时识别：&ldquo;{liveTranscript}&rdquo;
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 本句原地打分详情，无需抬头回看顶部 */}
+                  {!isCurrRec && report && (
+                    <div
+                      className="mt-2 px-3 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2"
+                      style={{
+                        backgroundColor: 'var(--bg-card)',
+                        borderColor: 'var(--border-color)',
+                      }}
+                    >
+                      {report.mode === 'scored' ? (
+                        <>
+                          <div className="flex items-center gap-3 font-mono-code text-[11px]">
+                            <span className="text-sky-400">准确 {report.accuracy}%</span>
+                            <span className="text-emerald-400">完整 {report.completeness}%</span>
+                            <span className="text-purple-400">流利 {report.fluency}%</span>
+                          </div>
+                          <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                            {report.feedback}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-amber-400">{report.feedback}</span>
+                      )}
                     </div>
                   )}
                 </div>

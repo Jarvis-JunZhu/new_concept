@@ -12,17 +12,15 @@ import {
   Download,
   Upload,
   X,
-  Play,
   ShieldCheck,
   Cloud,
 } from 'lucide-react';
 import {
-  KOKORO_VOICES,
   type KokoroVoiceId,
   type ThemeMode,
   type UserStats,
 } from '../types/lesson';
-import { playSentence, type KokoroModelState } from '../utils/audioEngine';
+import { type KokoroModelState } from '../utils/audioEngine';
 
 export type ShellTab = 'home' | 'library' | 'review' | 'admin';
 
@@ -60,9 +58,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   onToggleTheme,
   soundFxEnabled,
   onToggleSoundFx,
-  voiceId,
-  onChangeVoice,
-  modelState,
+  voiceId: _voiceId,
+  onChangeVoice: _onChangeVoice,
+  modelState: _modelState,
   cachedAudioCount,
   cachedBookCount,
   cachedLessonCount,
@@ -79,21 +77,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     setInternalSettingsOpen(false);
     onExternalSettingsClose?.();
   };
-  const [testingVoiceId, setTestingVoiceId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const handleTestVoice = (id: KokoroVoiceId) => {
-    setTestingVoiceId(id);
-    const v = KOKORO_VOICES.find((item) => item.id === id);
-    playSentence({
-      text: 'Practice makes progress. Let us enjoy learning English today!',
-      voiceId: id,
-      accent: v?.accent ?? 'en-GB',
-      rate: 1.0,
-      onEnd: () => setTestingVoiceId(null),
-      onError: () => setTestingVoiceId(null),
-    });
-  };
 
   const navItems: { id: ShellTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'home', label: '今日学习', icon: <Sparkles className="w-4 h-4" /> },
@@ -410,63 +394,17 @@ export const AppShell: React.FC<AppShellProps> = ({
               </div>
             </div>
 
-            {/* 备用朗读口音与音色选择 */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                  备用朗读口音与音色
+            {/* 音频播放模式说明 */}
+            <div className="p-3.5 rounded-xl border space-y-1.5" style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                  音频播放引擎
                 </span>
-                <span className="text-[11px] text-emerald-400">
-                  {modelState.status === 'ready'
-                    ? '离线增强就绪'
-                    : modelState.status === 'loading'
-                    ? `加载中 ${modelState.progress}%`
-                    : '云端原声优先'}
-                </span>
+                <span className="text-[11px] text-emerald-400 font-semibold">云端原声 MP3 优先</span>
               </div>
               <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                已配置云端音频的课文将直接播放云端高清原声；单字点读或无原声句子使用下方口音朗读。
+                课文全部使用真人 MP3 原声播放并自动离线缓存；仅单字点读时使用系统内置英语发音。
               </p>
-              <div className="space-y-1.5">
-                {KOKORO_VOICES.map((v) => {
-                  const selected = v.id === voiceId;
-                  return (
-                    <div
-                      key={v.id}
-                      onClick={() => onChangeVoice(v.id)}
-                      className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
-                        selected ? 'ring-1 ring-sky-400/60' : 'hover:opacity-90'
-                      }`}
-                      style={{
-                        backgroundColor: selected ? 'var(--bg-hover)' : 'var(--bg-card)',
-                        borderColor: selected ? 'var(--accent)' : 'var(--border-color)',
-                      }}
-                    >
-                      <div>
-                        <div className="text-sm font-medium">{v.label}</div>
-                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {v.accent === 'en-GB' ? '英式发音 · British' : '美式发音 · American'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleTestVoice(v.id);
-                        }}
-                        className="px-2.5 py-1 rounded-lg border text-xs flex items-center gap-1 cursor-pointer"
-                        style={{
-                          borderColor: 'var(--border-color)',
-                          color: testingVoiceId === v.id ? 'var(--accent)' : 'var(--text-secondary)',
-                        }}
-                      >
-                        <Play className="w-3 h-3" />
-                        <span>{testingVoiceId === v.id ? '播放中' : '试听'}</span>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
             </div>
 
             {/* 学习数据备份 */}

@@ -14,6 +14,7 @@ export interface ParsedLrcResult {
 
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 const LATIN_RE = /[a-zA-Z]/;
+const LRC_AD_RE = /(tysoft\.net|新概念英语学习软件|https?:\/\/|www\.)/i;
 
 /**
  * 读取 LRC 字幕文件文本：优先 UTF-8（含 BOM 兼容），若存在非 UTF-8 字节则自动回退 GB18030/GBK，防止中文乱码
@@ -139,7 +140,7 @@ export function parseLrcContent(
       .replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, '')
       .trim();
 
-    if (!cleanText) continue;
+    if (!cleanText || LRC_AD_RE.test(cleanText)) continue;
 
     for (const ts of timestamps) {
       rawEntries.push({

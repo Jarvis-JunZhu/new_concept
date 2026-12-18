@@ -10,7 +10,6 @@ import {
   AlertCircle,
   Loader2,
   BookPlus,
-  Volume2,
   Mic,
   Eye,
   EyeOff,
@@ -18,15 +17,9 @@ import {
   Database,
   HardDrive,
   FileJson,
-  Square,
   Cloud,
 } from 'lucide-react';
-import {
-  KOKORO_VOICES,
-  type BookMeta,
-  type KokoroVoiceId,
-  type LessonData,
-} from '../types/lesson';
+import type { BookMeta, LessonData } from '../types/lesson';
 import {
   DEFAULT_BOOKS,
   buildAutoStages,
@@ -39,7 +32,6 @@ import {
   adminFetchBooks,
   adminSaveBook,
   adminSaveLessons,
-  adminUploadAudioSlice,
   checkCloudHealth,
   getSavedAdminKey,
   setSavedAdminKey,
@@ -47,7 +39,6 @@ import {
   type CloudBookMeta,
   type CloudHealth,
 } from '../utils/cloudApi';
-import { synthesizeVoiceBlob } from '../utils/audioEngine';
 import {
   ContentWorkbenchModal,
   type WorkbenchInitialMode,
@@ -84,13 +75,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   const [bPublished, setBPublished] = useState(true);
   const [savingBook, setSavingBook] = useState(false);
 
-  // 一键迁移 / 一键配音状态
+  // 一键迁移状态
   const [migratingNce2, setMigratingNce2] = useState(false);
-  const [ttsVoice, setTtsVoice] = useState<KokoroVoiceId>('bf_emma');
-  const [ttsGeneratingKey, setTtsGeneratingKey] = useState<string | null>(null);
-  const [isBatchGenerating, setIsBatchGenerating] = useState(false);
-  const [ttsProgressText, setTtsProgressText] = useState('');
-  const batchAbortRef = React.useRef(false);
 
   // 课文与音频工作台弹窗
   const [workbenchTarget, setWorkbenchTarget] = useState<{
@@ -290,95 +276,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
     }
   };
 
-  /** 为单篇纯文本课文在后台合成 AI 语音并逐句上传到 Cloudflare R2 */
-  const handleGenerateCloudAudioForLesson = async (lesson: LessonData) => {
-    const key = `${lesson.bookId}-${lesson.id}`;
-    setTtsGeneratingKey(key);
-    setError(null);
-    setNotice(null);
-    try {
-      const updatedSentences = [];
-      for (let i = 0; i < lesson.sentences.length; i++) {
-        const s = lesson.sentences[i];
-        setTtsProgressText(`L${lesson.id} 第 ${i + 1}/${lesson.sentences.length} 句合成并上传 R2...`);
-        const blob = await synthesizeVoiceBlob(s.en, ttsVoice);
-        const url = await adminUploadAudioSlice(adminKey, blob, lesson.bookId, lesson.id, i + 1);
-        updatedSentences.push({ ...s, audioUrl: url });
-      }
-      const updatedLesson: LessonData = { ...lesson, sentences: updatedSentences };
-      await adminSaveLessons(adminKey, [updatedLesson]);
-      setNotice(`Lesson ${lesson.id} 共 ${updatedSentences.length} 句已全部生成云端 R2 音频！`);
-      await loadLessons(adminKey, lesson.bookId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '生成或上传云端音频失败');
-    } finally {
-      setTtsGeneratingKey(null);
-      setTtsProgressText('');
-    }
-  };
-
-  /** 批量为当前教材所有缺少云端 R2 音频的课文生成配音（支持随时暂停） */
-  const handleBatchGenerateMissingAudio = async () => {
-    const missing = lessons.filter(
-      (l) => l.sentences.length > 0 && l.sentences.some((s) => !s.audioUrl)
-    );
-    if (missing.length === 0) return;
-
-    batchAbortRef.current = false;
-    setIsBatchGenerating(true);
-    setError(null);
-    setNotice(null);
-    let completedLessons = 0;
-
-    try {
-      for (let lIdx = 0; lIdx < missing.length; lIdx++) {
-        if (batchAbortRef.current) break;
-        const lesson = missing[lIdx];
-        setTtsGeneratingKey(`${lesson.bookId}-${lesson.id}`);
-        const updatedSentences = [];
-
-        for (let sIdx = 0; sIdx < lesson.sentences.length; sIdx++) {
-          if (batchAbortRef.current) break;
-          const s = lesson.sentences[sIdx];
-          if (s.audioUrl) {
-            updatedSentences.push(s);
-            continue;
-          }
-          setTtsProgressText(
-            `批量配音 (${lIdx + 1}/${missing.length} 课) · L${lesson.id} 第 ${sIdx + 1}/${lesson.sentences.length} 句合成并上传 R2...`
-          );
-          const blob = await synthesizeVoiceBlob(s.en, ttsVoice);
-          const url = await adminUploadAudioSlice(adminKey, blob, lesson.bookId, lesson.id, sIdx + 1);
-          updatedSentences.push({ ...s, audioUrl: url });
-        }
-
-        if (updatedSentences.length === lesson.sentences.length) {
-          await adminSaveLessons(adminKey, [{ ...lesson, sentences: updatedSentences }]);
-          completedLessons++;
-        }
-      }
-
-      if (selectedBookId) {
-        await loadLessons(adminKey, selectedBookId);
-      }
-      setNotice(
-        batchAbortRef.current
-          ? `已暂停批量配音，本次已完成 ${completedLessons} 课云端音频上传`
-          : `整册批量配音完成！共为 ${completedLessons} 课生成并上传云端 R2 音频`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '批量生成云端音频中断');
-    } finally {
-      setIsBatchGenerating(false);
-      setTtsGeneratingKey(null);
-      setTtsProgressText('');
-    }
-  };
-
   const selectedBook = books.find((b) => b.id === selectedBookId) ?? null;
-  const missingAudioLessonsCount = lessons.filter(
-    (l) => l.sentences.length > 0 && l.sentences.some((s) => !s.audioUrl)
-  ).length;
 
   if (!unlocked) {
     return (
@@ -649,57 +547,11 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                     {selectedBook.shortName} · 云端课文 ({lessons.length})
                   </h2>
                   <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                    上传音频或生成配音后将永久存储在 Cloudflare R2，用户端直接秒播
+                    导入 MP3 + LRC 或音频切片后将永久存储在 Cloudflare R2，用户端直接秒播
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={ttsVoice}
-                    onChange={(e) => setTtsVoice(e.target.value as KokoroVoiceId)}
-                    className="px-2.5 py-1.5 rounded-xl border text-xs outline-none"
-                    style={{
-                      backgroundColor: 'var(--bg-secondary)',
-                      borderColor: 'var(--border-color)',
-                      color: 'var(--text-secondary)',
-                    }}
-                    title="后台一键配音默认音色"
-                  >
-                    {KOKORO_VOICES.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        配音音色：{v.label}
-                      </option>
-                    ))}
-                  </select>
-
-                  {missingAudioLessonsCount > 0 && !isBatchGenerating && (
-                    <button
-                      type="button"
-                      disabled={Boolean(ttsGeneratingKey)}
-                      onClick={() => void handleBatchGenerateMissingAudio()}
-                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-emerald-400 flex items-center gap-1.5 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-45"
-                      style={{ borderColor: 'rgba(16,185,129,0.4)' }}
-                      title="自动为当前教材所有缺少音频的课文依次合成配音并上传 R2"
-                    >
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>批量补齐配音 ({missingAudioLessonsCount}课)</span>
-                    </button>
-                  )}
-
-                  {isBatchGenerating && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        batchAbortRef.current = true;
-                      }}
-                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-rose-400 flex items-center gap-1 cursor-pointer bg-rose-500/10"
-                      style={{ borderColor: 'rgba(244,63,94,0.4)' }}
-                    >
-                      <Square className="w-3 h-3 fill-rose-400" />
-                      <span>暂停批量配音</span>
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     onClick={() =>
@@ -750,13 +602,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                 </div>
               </div>
 
-              {ttsProgressText && (
-                <div className="px-3.5 py-2.5 rounded-xl bg-sky-500/10 border border-sky-400/30 text-sky-400 text-xs flex items-center gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                  <span>{ttsProgressText}</span>
-                </div>
-              )}
-
               {loadingLessons ? (
                 <div className="py-12 flex justify-center">
                   <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
@@ -772,7 +617,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                     const allHasCloudAudio =
                       lesson.sentences.length > 0 && cloudAudioCount === lesson.sentences.length;
                     const busyKey = `${lesson.bookId}-${lesson.id}`;
-                    const isGenerating = ttsGeneratingKey === busyKey;
 
                     return (
                       <div
@@ -802,24 +646,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {!allHasCloudAudio && (
-                            <button
-                              type="button"
-                              disabled={Boolean(ttsGeneratingKey)}
-                              onClick={() => void handleGenerateCloudAudioForLesson(lesson)}
-                              className="px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold text-emerald-400 flex items-center gap-1 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-45"
-                              style={{ borderColor: 'rgba(16,185,129,0.4)' }}
-                              title="在后台生成整课英语配音并上传 R2"
-                            >
-                              {isGenerating ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Volume2 className="w-3.5 h-3.5" />
-                              )}
-                              <span>{isGenerating ? '上传中...' : '生成云端配音'}</span>
-                            </button>
-                          )}
-
                           <button
                             type="button"
                             onClick={() =>

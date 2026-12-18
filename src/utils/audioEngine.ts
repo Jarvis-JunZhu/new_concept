@@ -304,9 +304,9 @@ export async function prefetchSentences(
 
   const uniqueMap = new Map<string, { text: string; audioUrl?: string }>();
   normalized.forEach((item) => {
-    const existing = uniqueMap.get(item.text);
-    if (!existing || (!existing.audioUrl && item.audioUrl)) {
-      uniqueMap.set(item.text, item);
+    const key = item.audioUrl ? `url::${item.audioUrl}` : `text::${item.text}`;
+    if (!uniqueMap.has(key)) {
+      uniqueMap.set(key, item);
     }
   });
   const queue = Array.from(uniqueMap.values());
