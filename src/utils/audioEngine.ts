@@ -166,6 +166,31 @@ function generateInWorker(
 }
 
 const inFlightSyntheses = new Map<string, Promise<string>>();
+const inFlightCloudFetches = new Map<string, Promise<string>>();
+
+async function fetchAndCacheCloudAudio(text: string, audioUrl: string): Promise<string> {
+  const existingUrl = await getRealAudioUrl(text, audioUrl);
+  if (existingUrl) return existingUrl;
+
+  const inflight = inFlightCloudFetches.get(audioUrl);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const res = await fetch(audioUrl);
+    if (!res.ok) {
+      throw new Error(`Cloud audio fetch failed: ${res.status}`);
+    }
+    const blob = await res.blob();
+    return await setRealAudioBlob(text, blob, audioUrl);
+  })();
+
+  inFlightCloudFetches.set(audioUrl, task);
+  try {
+    return await task;
+  } finally {
+    inFlightCloudFetches.delete(audioUrl);
+  }
+}
 
 function makeInFlightKey(voiceId: KokoroVoiceId, text: string): string {
   return `${voiceId}::${text.trim()}`;
@@ -300,13 +325,9 @@ export async function prefetchSentences(
 
     try {
       if (item.audioUrl) {
-        const existingBlob = await getRealAudioBlob(item.text);
+        const existingBlob = await getRealAudioBlob(item.text, item.audioUrl);
         if (!existingBlob) {
-          const res = await fetch(item.audioUrl);
-          if (res.ok) {
-            const blob = await res.blob();
-            await setRealAudioBlob(item.text, blob);
-          }
+          await fetchAndCacheCloudAudio(item.text, item.audioUrl);
         }
       } else if (modelState.isOfflineCached) {
         await synthesizeAndCache(item.text, voiceId, 'low');
@@ -417,37 +438,20 @@ export function playSentence(options: PlayOptions): void {
   stopAudio();
   const token = playbackToken;
 
-  const triggerUpcomingPrefetch = () => {
-    if (upcomingTexts && upcomingTexts.length > 0) {
-      void prefetchSentences(upcomingTexts, voiceId);
-    }
-  };
-
   if (audioUrl) {
-    playAudioUrl(
+    void playCloudAudioWithCache(
+      text,
       audioUrl,
+      voiceId,
+      accent,
       rate,
       token,
-      () => {
-        triggerUpcomingPrefetch();
-        onStart?.();
-      },
+      upcomingTexts,
+      onStart,
       onEnd,
-      () => {
-        void playWithKokoroOrFallback(
-          text,
-          voiceId,
-          accent,
-          rate,
-          token,
-          upcomingTexts,
-          onStart,
-          onEnd,
-          onError,
-          onCacheHit,
-          onSynthesizing
-        );
-      }
+      onError,
+      onCacheHit,
+      onSynthesizing
     );
     return;
   }
@@ -465,6 +469,66 @@ export function playSentence(options: PlayOptions): void {
     onCacheHit,
     onSynthesizing
   );
+}
+
+async function playCloudAudioWithCache(
+  text: string,
+  audioUrl: string,
+  voiceId: KokoroVoiceId,
+  accent: AccentType,
+  rate: number,
+  token: number,
+  upcomingTexts?: string[],
+  onStart?: () => void,
+  onEnd?: () => void,
+  onError?: () => void,
+  onCacheHit?: (hit: boolean) => void,
+  onSynthesizing?: (synthesizing: boolean) => void
+): Promise<void> {
+  const triggerUpcoming = () => {
+    if (upcomingTexts && upcomingTexts.length > 0) {
+      void prefetchSentences(upcomingTexts, voiceId);
+    }
+  };
+
+  const fallback = () => {
+    void playWithKokoroOrFallback(
+      text,
+      voiceId,
+      accent,
+      rate,
+      token,
+      upcomingTexts,
+      onStart,
+      onEnd,
+      onError,
+      onCacheHit,
+      onSynthesizing
+    );
+  };
+
+  try {
+    const cachedUrl = await getRealAudioUrl(text, audioUrl);
+    if (token !== playbackToken) return;
+
+    if (cachedUrl) {
+      onCacheHit?.(true);
+      onSynthesizing?.(false);
+      triggerUpcoming();
+      playAudioUrl(cachedUrl, rate, token, onStart, onEnd, fallback);
+      return;
+    }
+
+    onCacheHit?.(false);
+    const localUrl = await fetchAndCacheCloudAudio(text, audioUrl);
+    if (token !== playbackToken) return;
+
+    triggerUpcoming();
+    playAudioUrl(localUrl, rate, token, onStart, onEnd, fallback);
+  } catch {
+    if (token !== playbackToken) return;
+    fallback();
+  }
 }
 
 async function playWithKokoroOrFallback(

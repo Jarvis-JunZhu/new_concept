@@ -29,6 +29,7 @@ import {
   groupWhisperChunksIntoSentences,
 } from './audioSlicer';
 import { splitAudioIntoSpeechWindows } from './audioVad';
+import { parseLrcContent } from './lrcParser';
 
 describe('diffSentence 听写与默写比对引擎', () => {
   it('完全匹配时应忽略大小写和标点差异并给出 100% 准确率', () => {
@@ -390,5 +391,39 @@ describe('audioSlicer 根据文章自动静音谷点裁剪', () => {
       }
     }
     expect(windows[windows.length - 1].endSec).toBeGreaterThanOrEqual(77.2);
+  });
+});
+
+describe('parseLrcContent LRC 字幕解析引擎', () => {
+  it('应解析标准英文 LRC 与同行双语、同时间戳双语并提取标题', () => {
+    const lrc = `
+[ti:A private conversation]
+[ar:New Concept English]
+[00:05.20]Last week I went to the theatre.
+[00:05.20]上星期我去看戏。
+[00:09.50]I had a very good seat. | 我的座位很好。
+[00:13.00]The play was very interesting.
+`;
+    const res = parseLrcContent(lrc, 18.0);
+    expect(res.title).toBe('A private conversation');
+    expect(res.segments).toHaveLength(3);
+    expect(res.segments[0]).toEqual({
+      en: 'Last week I went to the theatre.',
+      zh: '上星期我去看戏。',
+      startSec: 5.2,
+      endSec: 9.5,
+    });
+    expect(res.segments[1]).toEqual({
+      en: 'I had a very good seat.',
+      zh: '我的座位很好。',
+      startSec: 9.5,
+      endSec: 13.0,
+    });
+    expect(res.segments[2]).toEqual({
+      en: 'The play was very interesting.',
+      zh: '',
+      startSec: 13.0,
+      endSec: 18.0,
+    });
   });
 });

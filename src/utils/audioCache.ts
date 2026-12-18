@@ -5,6 +5,7 @@
 const DB_NAME = 'nce2_kokoro_audio_cache_v1';
 const STORE_NAME = 'audio_blobs';
 export const REAL_AUDIO_VOICE_KEY = '__imported_real_audio__';
+export const CLOUD_AUDIO_VOICE_KEY = '__cloud_audio__';
 
 const memoryUrlCache = new Map<string, string>();
 const memoryBlobCache = new Map<string, Blob>();
@@ -29,6 +30,14 @@ function makeKey(voiceId: string, text: string): string {
   return `${voiceId}::${text.trim()}`;
 }
 
+function makeRealAudioKey(text: string, audioUrl?: string): string {
+  const trimmedUrl = audioUrl?.trim();
+  if (trimmedUrl) {
+    return makeKey(CLOUD_AUDIO_VOICE_KEY, trimmedUrl);
+  }
+  return makeKey(REAL_AUDIO_VOICE_KEY, text);
+}
+
 function openCacheDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === 'undefined') {
     return Promise.reject(new Error('IndexedDB unavailable'));
@@ -49,8 +58,7 @@ function openCacheDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-export async function getCachedAudioUrl(voiceId: string, text: string): Promise<string | null> {
-  const key = makeKey(voiceId, text);
+async function getCachedUrlByKey(key: string): Promise<string | null> {
   const memUrl = memoryUrlCache.get(key);
   if (memUrl) return memUrl;
 
@@ -75,8 +83,11 @@ export async function getCachedAudioUrl(voiceId: string, text: string): Promise<
   return null;
 }
 
-export async function getCachedAudioBlob(voiceId: string, text: string): Promise<Blob | null> {
-  const key = makeKey(voiceId, text);
+export async function getCachedAudioUrl(voiceId: string, text: string): Promise<string | null> {
+  return getCachedUrlByKey(makeKey(voiceId, text));
+}
+
+async function getCachedBlobByKey(key: string): Promise<Blob | null> {
   const memBlob = memoryBlobCache.get(key);
   if (memBlob) return memBlob;
 
@@ -102,12 +113,13 @@ export async function getCachedAudioBlob(voiceId: string, text: string): Promise
   return null;
 }
 
-export async function setCachedAudioBlob(
-  voiceId: string,
-  text: string,
-  blob: Blob
-): Promise<string> {
-  const key = makeKey(voiceId, text);
+export async function getCachedAudioBlob(voiceId: string, text: string): Promise<Blob | null> {
+  return getCachedBlobByKey(makeKey(voiceId, text));
+}
+
+async function setCachedBlobByKey(key: string, blob: Blob): Promise<string> {
+  const prevUrl = memoryUrlCache.get(key);
+  if (prevUrl) URL.revokeObjectURL(prevUrl);
   const url = URL.createObjectURL(blob);
   memoryUrlCache.set(key, url);
   memoryBlobCache.set(key, blob);
@@ -128,16 +140,28 @@ export async function setCachedAudioBlob(
   return url;
 }
 
-export async function setRealAudioBlob(text: string, blob: Blob): Promise<string> {
-  return setCachedAudioBlob(REAL_AUDIO_VOICE_KEY, text, blob);
+export async function setCachedAudioBlob(
+  voiceId: string,
+  text: string,
+  blob: Blob
+): Promise<string> {
+  return setCachedBlobByKey(makeKey(voiceId, text), blob);
 }
 
-export async function getRealAudioUrl(text: string): Promise<string | null> {
-  return getCachedAudioUrl(REAL_AUDIO_VOICE_KEY, text);
+export async function setRealAudioBlob(
+  text: string,
+  blob: Blob,
+  audioUrl?: string
+): Promise<string> {
+  return setCachedBlobByKey(makeRealAudioKey(text, audioUrl), blob);
 }
 
-export async function getRealAudioBlob(text: string): Promise<Blob | null> {
-  return getCachedAudioBlob(REAL_AUDIO_VOICE_KEY, text);
+export async function getRealAudioUrl(text: string, audioUrl?: string): Promise<string | null> {
+  return getCachedUrlByKey(makeRealAudioKey(text, audioUrl));
+}
+
+export async function getRealAudioBlob(text: string, audioUrl?: string): Promise<Blob | null> {
+  return getCachedBlobByKey(makeRealAudioKey(text, audioUrl));
 }
 
 export async function deleteRealAudioBlobs(texts: string[]): Promise<void> {

@@ -74,17 +74,20 @@ export const WarmupListenView: React.FC<WarmupListenViewProps> = ({
     setCompletedOnce(false);
 
     let cancelled = false;
-    const texts = sentences.map((s) => s.en);
 
-    const getSentenceBlob = async (t: string): Promise<Blob | null> => {
-      return (await getRealAudioBlob(t)) ?? (await getCachedAudioBlob(voiceId, t));
+    const getSentenceBlob = async (s: { en: string; audioUrl?: string }): Promise<Blob | null> => {
+      if (s.audioUrl) {
+        const cloudBlob = await getRealAudioBlob(s.en, s.audioUrl);
+        if (cloudBlob) return cloudBlob;
+      }
+      return (await getRealAudioBlob(s.en)) ?? (await getCachedAudioBlob(voiceId, s.en));
     };
 
     const prepareSeamlessArticle = async () => {
-      if (texts.length === 0) return;
+      if (sentences.length === 0) return;
 
-      // 1. 先检查已有缓存（优先命中用户导入裁剪的真人语音）
-      const initialBlobs = await Promise.all(texts.map(getSentenceBlob));
+      // 1. 先检查已有缓存（优先命中云端音频缓存与本地导入真人语音）
+      const initialBlobs = await Promise.all(sentences.map(getSentenceBlob));
       if (cancelled || !isMountedRef.current) return;
       setCachedFlags(initialBlobs.map(Boolean));
 
@@ -97,7 +100,7 @@ export const WarmupListenView: React.FC<WarmupListenViewProps> = ({
           async () => {
             if (cancelled || !isMountedRef.current) return;
             const flags = await Promise.all(
-              texts.map(async (t) => Boolean(await getSentenceBlob(t)))
+              sentences.map(async (s) => Boolean(await getSentenceBlob(s)))
             );
             if (!cancelled && isMountedRef.current) {
               setCachedFlags(flags);
@@ -109,7 +112,7 @@ export const WarmupListenView: React.FC<WarmupListenViewProps> = ({
       if (cancelled || !isMountedRef.current) return;
 
       // 3. 取出全篇单句 Blob，裁剪首尾冗余静音并按设定句间停顿（默认 0.75s）拼合为自然连贯音频
-      const allBlobs = await Promise.all(texts.map(getSentenceBlob));
+      const allBlobs = await Promise.all(sentences.map(getSentenceBlob));
       const validBlobs = allBlobs.filter((b): b is Blob => Boolean(b));
       if (cancelled || !isMountedRef.current || validBlobs.length === 0) return;
 

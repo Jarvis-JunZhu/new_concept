@@ -110,6 +110,9 @@ self.onmessage = async (event: MessageEvent<WorkerMsg>) => {
   try {
     const transcriber = await getTranscriber();
     const windows = splitAudioIntoSpeechWindows(msg.audio16k, 16000);
+    if (windows.length === 0) {
+      throw new Error('音频过短或未检测到有效语音片段');
+    }
     const allChunks: Array<{ text: string; timestamp: [number, number | null] }> = [];
     const textParts: string[] = [];
     let lastGlobalEnd = 0;
@@ -137,6 +140,19 @@ self.onmessage = async (event: MessageEvent<WorkerMsg>) => {
       if (segText) textParts.push(segText);
 
       const segChunks = Array.isArray(result?.chunks) ? result.chunks : [];
+      if (segChunks.length === 0 && segText) {
+        const fallbackStart = Math.max(win.startSec, lastGlobalEnd);
+        const fallbackEnd = Math.max(fallbackStart, win.endSec);
+        allChunks.push({
+          text: segText,
+          timestamp: [
+            Number(fallbackStart.toFixed(3)),
+            Number(fallbackEnd.toFixed(3)),
+          ],
+        });
+        lastGlobalEnd = fallbackEnd;
+        continue;
+      }
       for (const raw of segChunks) {
         const text = typeof raw?.text === 'string' ? raw.text : '';
         if (!text.trim()) continue;

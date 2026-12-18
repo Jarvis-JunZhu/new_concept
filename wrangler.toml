@@ -7,14 +7,14 @@ directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 
-# 提示：以下 D1 / R2 / ADMIN_KEY 请直接在 Cloudflare 控制台 -> 设置 ->「绑定」和「运行时变量和密钥」中添加。
-# 如果你使用本地命令行 npx wrangler deploy 部署，也可以取消下方注释并填入真实 database_id：
-#
-# [[d1_databases]]
-# binding = "DB"
-# database_name = "echostudio-db"
-# database_id = "你的真实_D1_DATABASE_ID"
-#
-# [[r2_buckets]]
-# binding = "AUDIO_BUCKET"
-# bucket_name = "echostudio-audio"
+# D1 数据库与 R2 存储桶绑定（声明式配置，确保 Git 自动部署时保持绑定不被重置）
+[[d1_databases]]
+binding = "DB"
+database_name = "echostudio-db"
+database_id = "e01ed157-b4d1-4c51-ae0a-ea2e5e009f46"
+
+[[r2_buckets]]
+binding = "AUDIO_BUCKET"
+bucket_name = "echostudio-audio"
+
+# 提示：ADMIN_KEY 属于敏感密钥，请勿写入此文件，直接在 Cloudflare 控制台 -> 设置 ->「变量和密钥」中添加。

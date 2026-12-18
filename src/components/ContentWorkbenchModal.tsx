@@ -51,6 +51,7 @@ import {
   setRealAudioBlob,
 } from '../utils/audioCache';
 import { diffSentence } from '../utils/diffEngine';
+import { parseLrcContent, readLrcFileText } from '../utils/lrcParser';
 import { translateEnSentencesBatch } from '../utils/translator';
 import { adminUploadAudioSlice } from '../utils/cloudApi';
 
@@ -137,6 +138,8 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const [fullAudioUrl, setFullAudioUrl] = useState<string | null>(null);
   const [whisperChunks, setWhisperChunks] = useState<WhisperWordChunk[]>([]);
   const [audioFileName, setAudioFileName] = useState('');
+  const [lrcFileName, setLrcFileName] = useState('');
+  const [pendingLrcText, setPendingLrcText] = useState<string | null>(null);
   const [audioRows, setAudioRows] = useState<EditableAudioRow[]>([]);
   const [audioAlignMode, setAudioAlignMode] = useState<'asr' | 'existing'>('asr');
   const [isRecognizing, setIsRecognizing] = useState(false);
@@ -159,6 +162,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const audioFileInputRef = useRef<HTMLInputElement>(null);
+  const lrcFileInputRef = useRef<HTMLInputElement>(null);
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
   const enTextareaRef = useRef<HTMLTextAreaElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -306,7 +310,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     return [];
   }, [editingLesson, previewEnSentences, previewZhSentences]);
 
-  const buildRowsFromAsr = (data: DecodedLessonAudio, chunks: WhisperWordChunk[]) => {
+  const buildRowsFromAsr = (data: DecodedLessonAudio, chunks: WhisperWordChunk[]): number => {
     setAudioAlignMode('asr');
     const grouped = groupWhisperChunksIntoSentences(chunks, data.durationSec);
     const next: EditableAudioRow[] = grouped.map((g, idx) => {
@@ -321,6 +325,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       };
     });
     replaceAudioRows(next);
+    return next.length;
   };
 
   const buildRowsFromExisting = (data: DecodedLessonAudio, chunks: WhisperWordChunk[]) => {
@@ -343,7 +348,128 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     replaceAudioRows(next);
   };
 
-  const handleUploadAudioFile = async (file: File) => {
+  const runWhisperRecognition = async (data: DecodedLessonAudio) => {
+    setError(null);
+    setIsRecognizing(true);
+    setWhisperProgress({
+      stage: 'loading',
+      progress: 5,
+      detail: '正在准备 Whisper AI 识别模型...',
+    });
+
+    try {
+      const { chunks } = await transcribeWithWhisperWords(
+        data.mono,
+        data.sampleRate,
+        (info) => setWhisperProgress(info)
+      );
+      setWhisperChunks(chunks);
+      const count = buildRowsFromAsr(data, chunks);
+      if (count === 0) {
+        if (referenceSentences.length > 0) {
+          handleOfflineSilenceSliceFromData(data);
+          setError('Whisper 未识别出清晰英文句子，已自动切换「离线静音谷切分」对齐已有课文，请检查各句时间轴。');
+        } else {
+          setError('未能从该音频中识别出有效英文句子（可能是静音、纯音乐或人声过轻），请更换音频或先在「文本建课」录入课文后使用离线静音谷切分。');
+        }
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (/fetch|network|timeout|abort/i.test(rawMsg)) {
+        setError(
+          'Whisper AI 模型下载失败（网络拉取受阻）。请检查网络或切换 Wi-Fi 后重试；若已有本课课文，可直接点击下方「离线静音谷切分对齐」免模型切分！'
+        );
+      } else {
+        setError(rawMsg || '音频解码或识别失败，请检查音频格式');
+      }
+    } finally {
+      setIsRecognizing(false);
+      setWhisperProgress(null);
+    }
+  };
+
+  const applyLrcToAudio = (
+    data: DecodedLessonAudio,
+    lrcText: string,
+    fileName?: string
+  ): number => {
+    const parsed = parseLrcContent(lrcText, data.durationSec);
+    if (parsed.segments.length === 0) {
+      setError('LRC 字幕文件中未解析出有效时间戳句子（格式示例：[00:12.30]Hello world.）');
+      return 0;
+    }
+
+    if (parsed.title && !title.trim()) {
+      setTitle(parsed.title);
+    }
+
+    setAudioAlignMode('asr');
+    setWhisperChunks([]);
+    if (fileName) setLrcFileName(fileName);
+    setPendingLrcText(null);
+
+    const next: EditableAudioRow[] = parsed.segments.map((seg, idx) => {
+      const sliced = sliceSingleSegment(data, idx, seg.startSec, seg.endSec);
+      const ref = findBestRef(seg.en, referenceSentences);
+      const fallbackZh = ref?.zh && ref.zh !== '（未提供对应中文翻译）' ? ref.zh : '';
+      return {
+        ...sliced,
+        uid: `lrc-${idx}-${Date.now()}`,
+        en: seg.en,
+        zh: seg.zh || fallbackZh,
+        matchedOriginalEn: ref?.en,
+      };
+    });
+    replaceAudioRows(next);
+    return next.length;
+  };
+
+  const handleUploadLrcFile = async (file: File) => {
+    setError(null);
+    try {
+      const text = await readLrcFileText(file);
+      if (decoded) {
+        applyLrcToAudio(decoded, text, file.name);
+      } else {
+        setPendingLrcText(text);
+        setLrcFileName(file.name);
+      }
+    } catch {
+      setError('读取 LRC 字幕文件失败，请确认文件格式正确');
+    }
+  };
+
+  const handleUploadAudioAndLrcFiles = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    const lrcFile = list.find((f) => /\.(lrc|txt)$/i.test(f.name));
+    const audioFile = list.find(
+      (f) => f.type.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|aac|flac|webm)$/i.test(f.name)
+    );
+
+    if (lrcFile && !audioFile) {
+      await handleUploadLrcFile(lrcFile);
+      return;
+    }
+
+    if (audioFile) {
+      let lrcOverride: { text: string; name: string } | undefined;
+      if (lrcFile) {
+        const text = await readLrcFileText(lrcFile);
+        lrcOverride = { text, name: lrcFile.name };
+      }
+      await handleUploadAudioFile(audioFile, lrcOverride);
+      return;
+    }
+
+    setError('请上传 MP3 / WAV / M4A / OGG 音频文件或 .lrc 字幕文件');
+  };
+
+  const handleUploadAudioFile = async (
+    file: File,
+    lrcOverride?: { text: string; name: string }
+  ) => {
     setError(null);
     setRestoredFromSaved(false);
     setUploadedAudioBlob(file);
@@ -364,43 +490,40 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     try {
       const data = await decodeLessonAudioFile(file);
       setDecoded(data);
-      const { chunks } = await transcribeWithWhisperWords(
-        data.mono,
-        data.sampleRate,
-        (info) => setWhisperProgress(info)
-      );
-      setWhisperChunks(chunks);
-      buildRowsFromAsr(data, chunks);
+
+      const lrcTextToUse = lrcOverride?.text ?? pendingLrcText;
+      const lrcNameToUse = lrcOverride?.name ?? lrcFileName;
+      if (lrcTextToUse) {
+        applyLrcToAudio(data, lrcTextToUse, lrcNameToUse);
+        setIsRecognizing(false);
+        setWhisperProgress(null);
+        return;
+      }
+
+      await runWhisperRecognition(data);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : '';
-      if (/fetch|network|timeout/i.test(rawMsg)) {
-        setError(
-          'Whisper AI 模型下载失败（网络拉取受阻）。请检查网络或切换 Wi-Fi 后重试；若已有本课课文，可直接点击下方「离线静音谷切分对齐」免模型切分！'
-        );
-      } else {
-        setError(rawMsg || '音频解码或识别失败，请检查音频格式');
-      }
-    } finally {
+      setError(rawMsg || '音频解码失败，请检查音频文件格式是否受浏览器支持');
       setIsRecognizing(false);
       setWhisperProgress(null);
     }
   };
 
   /** 纯离线静音谷兜底切分：无需下载 Whisper 模型，直接按能量静音谷对齐已有课文 */
-  const handleOfflineSilenceSlice = () => {
-    if (!decoded || referenceSentences.length === 0) return;
+  const handleOfflineSilenceSliceFromData = (data: DecodedLessonAudio) => {
+    if (referenceSentences.length === 0) return;
     setError(null);
     setAudioAlignMode('existing');
-    const energies = extractFrameEnergies(decoded.mono, decoded.sampleRate, 0.02);
+    const energies = extractFrameEnergies(data.mono, data.sampleRate, 0.02);
     const bounds = computeAutoSliceBoundaries(
       energies,
       0.02,
-      decoded.durationSec,
+      data.durationSec,
       referenceSentences.map((s) => s.en),
       0
     );
     const next: EditableAudioRow[] = bounds.map((b, idx) => {
-      const seg = sliceSingleSegment(decoded, idx, b.startSec, b.endSec);
+      const seg = sliceSingleSegment(data, idx, b.startSec, b.endSec);
       return {
         ...seg,
         uid: `vad-${idx}-${Date.now()}`,
@@ -409,6 +532,11 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       };
     });
     replaceAudioRows(next);
+  };
+
+  const handleOfflineSilenceSlice = () => {
+    if (!decoded) return;
+    handleOfflineSilenceSliceFromData(decoded);
   };
 
   /** 将当前音频句与上一句无缝合并（文字拼接 + 音频时间合并重新裁剪） */
@@ -568,6 +696,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
         let audioUrl: string | undefined;
         if (cloudAdminKey) {
           audioUrl = await adminUploadAudioSlice(cloudAdminKey, r.blob, bookId, lessonId, i + 1);
+          await setRealAudioBlob(en, r.blob, audioUrl);
         }
         sentences.push({
           id: `${bookId}-l${lessonId}-s${i + 1}`,
@@ -1023,16 +1152,41 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                     style={{ background: 'linear-gradient(135deg, #0ea5e9 0%, #10b981 100%)' }}
                   >
                     <Upload className="w-4 h-4" />
-                    <span>{decoded ? '更换音频文件' : '选择或拖入音频 (MP3 / WAV / M4A)'}</span>
+                    <span>{decoded ? '更换音频 / MP3+LRC' : '选择音频或 MP3+LRC'}</span>
                   </button>
                   <input
                     ref={audioFileInputRef}
                     type="file"
-                    accept="audio/*"
+                    accept="audio/*,.lrc,.txt"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        void handleUploadAudioAndLrcFiles(e.target.files);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    disabled={isRecognizing}
+                    onClick={() => lrcFileInputRef.current?.click()}
+                    className="px-3 py-2 rounded-xl border text-xs font-semibold text-violet-400 flex items-center gap-1.5 cursor-pointer hover:bg-violet-500/10 disabled:opacity-50"
+                    style={{ borderColor: 'rgba(139,92,246,0.4)' }}
+                    title="导入 .lrc 同步字幕文件，免模型按时间轴精确切分"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>{lrcFileName ? '更换 LRC 字幕' : '导入 .lrc 字幕'}</span>
+                  </button>
+                  <input
+                    ref={lrcFileInputRef}
+                    type="file"
+                    accept=".lrc,.txt"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
-                      if (f) void handleUploadAudioFile(f);
+                      if (f) void handleUploadLrcFile(f);
                       e.target.value = '';
                     }}
                   />
@@ -1040,6 +1194,14 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                   {audioFileName && (
                     <span className="text-xs font-mono-code text-sky-400">
                       {audioFileName} {decoded ? `(${decoded.durationSec.toFixed(1)}s)` : ''}
+                    </span>
+                  )}
+
+                  {lrcFileName && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-violet-500/15 text-violet-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      字幕：{lrcFileName}
+                      {pendingLrcText && !decoded ? '（待上传音频）' : ''}
                     </span>
                   )}
 
@@ -1067,43 +1229,45 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
 
                 <div className="flex flex-wrap items-center gap-2">
                   {decoded && whisperChunks.length > 0 && !isRecognizing && (
-                    <>
-                      <div
-                        className="inline-flex p-0.5 rounded-xl border text-[11px]"
-                        style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                    <div
+                      className="inline-flex p-0.5 rounded-xl border text-[11px]"
+                      style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => buildRowsFromAsr(decoded, whisperChunks)}
+                        className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
+                          audioAlignMode === 'asr' ? 'text-white' : ''
+                        }`}
+                        style={
+                          audioAlignMode === 'asr'
+                            ? { backgroundColor: 'var(--accent)' }
+                            : { color: 'var(--text-secondary)' }
+                        }
                       >
+                        音频自然识别 (音画100%同步)
+                      </button>
+                      {referenceSentences.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => buildRowsFromAsr(decoded, whisperChunks)}
+                          onClick={() => buildRowsFromExisting(decoded, whisperChunks)}
                           className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
-                            audioAlignMode === 'asr' ? 'text-white' : ''
+                            audioAlignMode === 'existing' ? 'text-white' : ''
                           }`}
                           style={
-                            audioAlignMode === 'asr'
+                            audioAlignMode === 'existing'
                               ? { backgroundColor: 'var(--accent)' }
                               : { color: 'var(--text-secondary)' }
                           }
                         >
-                          音频自然识别 (音画100%同步)
+                          对齐已有课文
                         </button>
-                        {referenceSentences.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => buildRowsFromExisting(decoded, whisperChunks)}
-                            className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
-                              audioAlignMode === 'existing' ? 'text-white' : ''
-                            }`}
-                            style={
-                              audioAlignMode === 'existing'
-                                ? { backgroundColor: 'var(--accent)' }
-                                : { color: 'var(--text-secondary)' }
-                            }
-                          >
-                            对齐已有课文
-                          </button>
-                        )}
-                      </div>
+                      )}
+                    </div>
+                  )}
 
+                  {decoded && audioRows.length > 0 && !isRecognizing && (
+                    <>
                       {hasMatchedOriginals && (
                         <button
                           type="button"
@@ -1390,8 +1554,9 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                   onDrop={(e) => {
                     e.preventDefault();
                     setIsDraggingAudio(false);
-                    const f = e.dataTransfer.files?.[0];
-                    if (f) void handleUploadAudioFile(f);
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      void handleUploadAudioAndLrcFiles(e.dataTransfer.files);
+                    }
                   }}
                   onClick={() => audioFileInputRef.current?.click()}
                   className={`p-14 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center text-center gap-3 cursor-pointer transition ${
@@ -1401,23 +1566,38 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 >
                   <Mic className="w-10 h-10 text-sky-400 opacity-80" />
                   <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    拖拽或点击上传整篇英语音频（MP3 / WAV / M4A / OGG）
+                    拖拽或点击上传 MP3 + LRC 字幕，或单独上传整篇英语音频
                   </div>
                   <p className="text-xs max-w-lg leading-relaxed">
-                    本地 <strong>Whisper AI</strong> 将直接听音转写出每一句英文与精确时间戳；支持直接<strong>修改识别文字、合并相邻句、删除开头旁白、一键自动翻译中文</strong>，保存后一次性建好课文并绑定真人原声！
+                    同时选入 <strong>MP3 + LRC</strong> 可免模型秒级精确切分与导入双语字幕；单独上传音频则由本地 <strong>Whisper AI</strong> 自动转写与对齐，保存后一次性建课并绑定真人原声！
                   </p>
-                  {decoded && referenceSentences.length > 0 && !isRecognizing && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleOfflineSilenceSlice();
-                      }}
-                      className="mt-2 px-4 py-2 rounded-xl border text-xs font-semibold text-emerald-400 bg-emerald-500/10 cursor-pointer hover:bg-emerald-500/20 transition"
-                      style={{ borderColor: 'rgba(16,185,129,0.45)' }}
-                    >
-                      离线静音谷切分对齐已有 {referenceSentences.length} 句课文（免下载模型）
-                    </button>
+                  {decoded && !isRecognizing && (
+                    <div className="mt-2 flex flex-wrap items-center justify-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runWhisperRecognition(decoded);
+                        }}
+                        className="px-4 py-2 rounded-xl border text-xs font-semibold text-sky-400 bg-sky-500/10 cursor-pointer hover:bg-sky-500/20 transition"
+                        style={{ borderColor: 'rgba(14,165,233,0.45)' }}
+                      >
+                        重新解析当前音频
+                      </button>
+                      {referenceSentences.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOfflineSilenceSlice();
+                          }}
+                          className="px-4 py-2 rounded-xl border text-xs font-semibold text-emerald-400 bg-emerald-500/10 cursor-pointer hover:bg-emerald-500/20 transition"
+                          style={{ borderColor: 'rgba(16,185,129,0.45)' }}
+                        >
+                          离线静音谷切分对齐已有 {referenceSentences.length} 句课文（免下载模型）
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

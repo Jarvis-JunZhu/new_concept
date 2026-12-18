@@ -72,6 +72,30 @@ export async function transcribeWithWhisperWords(
   const requestId = nextReqId++;
 
   return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      worker.removeEventListener('message', handleMessage);
+      worker.removeEventListener('error', handleError);
+      worker.removeEventListener('messageerror', handleMessageError);
+    };
+
+    const handleError = (err: ErrorEvent) => {
+      cleanup();
+      if (whisperWorker === worker) {
+        worker.terminate();
+        whisperWorker = null;
+      }
+      reject(new Error(err.message || 'Whisper 后台识别线程异常崩溃'));
+    };
+
+    const handleMessageError = () => {
+      cleanup();
+      if (whisperWorker === worker) {
+        worker.terminate();
+        whisperWorker = null;
+      }
+      reject(new Error('Whisper 后台线程消息传输失败'));
+    };
+
     const handleMessage = (event: MessageEvent) => {
       const msg = event.data as
         | { type: 'progress'; stage: 'loading' | 'transcribing'; progress: number; detail: string }
@@ -88,18 +112,20 @@ export async function transcribeWithWhisperWords(
       }
 
       if (msg.type === 'done' && msg.requestId === requestId) {
-        worker.removeEventListener('message', handleMessage);
+        cleanup();
         resolve({ chunks: msg.chunks, text: msg.text });
         return;
       }
 
       if (msg.type === 'error' && msg.requestId === requestId) {
-        worker.removeEventListener('message', handleMessage);
+        cleanup();
         reject(new Error(msg.error));
       }
     };
 
     worker.addEventListener('message', handleMessage);
+    worker.addEventListener('error', handleError);
+    worker.addEventListener('messageerror', handleMessageError);
     worker.postMessage({ type: 'align', requestId, audio16k }, { transfer: [audio16k.buffer] });
   });
 }
