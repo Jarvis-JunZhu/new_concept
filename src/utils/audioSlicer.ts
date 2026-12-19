@@ -897,10 +897,87 @@ function findNearestSilencePoint(
   return minIdx * frameSec;
 }
 
+interface SilenceGapInfo {
+  startSec: number;
+  endSec: number;
+  midSec: number;
+  durationSec: number;
+}
+
+/** 提取整篇音频中所有连续的无波静音区间（>= 0.06s） */
+function extractSilenceGaps(env: SpeechEnvelope, minGapSec = 0.06): SilenceGapInfo[] {
+  const { energies, frameSec, quietThresh, frameCount } = env;
+  const gaps: SilenceGapInfo[] = [];
+  let inSil = false;
+  let silStart = 0;
+
+  for (let f = 0; f < frameCount; f++) {
+    const quiet = energies[f] <= quietThresh;
+    if (quiet && !inSil) {
+      inSil = true;
+      silStart = f;
+    } else if (!quiet && inSil) {
+      inSil = false;
+      const dur = (f - silStart) * frameSec;
+      if (dur >= minGapSec) {
+        const s = silStart * frameSec;
+        const e = f * frameSec;
+        gaps.push({ startSec: s, endSec: e, midSec: (s + e) / 2, durationSec: dur });
+      }
+    }
+  }
+  if (inSil) {
+    const dur = (frameCount - silStart) * frameSec;
+    if (dur >= minGapSec) {
+      const s = silStart * frameSec;
+      const e = frameCount * frameSec;
+      gaps.push({ startSec: s, endSec: e, midSec: (s + e) / 2, durationSec: dur });
+    }
+  }
+  return gaps;
+}
+
 /**
- * LRC 锚点引导 + 静音区局部精修（核心方案）：
- * 以每句 LRC 的原始起止时间为锚点限定搜索范围（绝对不会跨句错位），
- * 再用 10ms 双阈值静音检测把起终点拉到平坦无波静音区并留出自然余量（前 0.10s / 后 0.14s）。
+ * 统计 (tA, tB) 之间完整跨越了多少个“被独立静音包裹的有声段”（用于阻止边界跨过一整句去抢隔壁静音）
+ */
+function countCrossedCompleteIslands(
+  env: SpeechEnvelope,
+  tA: number,
+  tB: number
+): number {
+  const { energies, frameSec, quietThresh, speechThresh, frameCount } = env;
+  const lo = Math.max(0, Math.floor(Math.min(tA, tB) / frameSec));
+  const hi = Math.min(frameCount - 1, Math.ceil(Math.max(tA, tB) / frameSec));
+  if (hi - lo < 10) return 0;
+
+  // 只有两端都看到静音包裹着的独立语音块才算“完整跨越一个语音岛”
+  let crossed = 0;
+  let seenQuietBefore = false;
+  let inSpeech = false;
+  let speechFrames = 0;
+
+  for (let f = lo; f <= hi; f++) {
+    const e = energies[f];
+    if (e <= quietThresh) {
+      if (inSpeech && seenQuietBefore && speechFrames * frameSec >= 0.25) {
+        crossed++;
+      }
+      inSpeech = false;
+      speechFrames = 0;
+      seenQuietBefore = true;
+    } else if (e >= speechThresh || inSpeech) {
+      inSpeech = true;
+      speechFrames++;
+    }
+  }
+  return crossed;
+}
+
+/**
+ * LRC 锚点引导 + 句间大静音优先匹配（核心方案）：
+ * 1. LRC 经常比真实发音略晚（如 0.3~0.9s），因此在 [rawMid - 1.5s, rawMid + 1.0s] 内搜索所有真实无波静音区；
+ * 2. 综合“静音长度（句间大静音远优于词间 0.2s 小缝隙）”、“距锚点距离”和“跨岛惩罚（绝不跨过一整句）”；
+ * 3. 在安全隔离区间内向内收边并留自然余量；最后一句从起点向右遇长静音立即收尾，彻底排除结尾“叮”声。
  */
 export function refineBoundsWithLrcAnchors(
   mono: Float32Array,
@@ -908,18 +985,22 @@ export function refineBoundsWithLrcAnchors(
   totalDurationSec: number,
   anchors: Array<{ startSec: number; endSec: number }>,
   options?: {
-    searchRadiusSec?: number;
+    searchLeftSec?: number;
+    searchRightSec?: number;
     prePadSec?: number;
     postPadSec?: number;
   }
 ): Array<{ startSec: number; endSec: number }> {
   if (mono.length === 0 || anchors.length === 0) return anchors;
   const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
-  const searchRadiusSec = options?.searchRadiusSec ?? 0.55;
+  const allGaps = extractSilenceGaps(env, 0.06);
+
+  const searchLeftSec = options?.searchLeftSec ?? 1.5;
+  const searchRightSec = options?.searchRightSec ?? 1.0;
   const prePadSec = options?.prePadSec ?? 0.08;
   const postPadSec = options?.postPadSec ?? 0.14;
 
-  // 1. 计算相邻两句锚点之间的安全无波隔离点 barriers（严格限定在当前锚点邻域内，绝不跨越语音岛）
+  // 1. 计算相邻两句锚点之间的最优无波隔离点 barriers
   const barriers: number[] = [0];
   for (let i = 0; i < anchors.length - 1; i++) {
     const curr = anchors[i];
@@ -928,24 +1009,59 @@ export function refineBoundsWithLrcAnchors(
     const nextDur = Math.max(0.2, next.endSec - next.startSec);
     const rawMid = (curr.endSec + next.startSec) / 2;
 
-    // 搜索区间不超过当前句/下句自身长度的 45%，从数学上杜绝跳过整句
-    const leftLimit = curr.startSec + Math.min(currDur * 0.55, Math.max(0.2, currDur - 0.15));
-    const rightLimit = next.endSec - Math.min(nextDur * 0.55, Math.max(0.2, nextDur - 0.15));
+    const leftLimit = curr.startSec + Math.min(currDur * 0.45, Math.max(0.25, currDur - 0.2));
+    const rightLimit = next.endSec - Math.min(nextDur * 0.45, Math.max(0.25, nextDur - 0.2));
 
     const minSearch = Math.max(
       barriers[i] + 0.15,
-      Math.max(leftLimit, rawMid - searchRadiusSec)
+      Math.max(leftLimit, rawMid - searchLeftSec)
     );
     const maxSearch = Math.min(
       totalDurationSec - 0.15,
-      Math.min(rightLimit, rawMid + searchRadiusSec)
+      Math.min(rightLimit, rawMid + searchRightSec)
     );
 
-    const b =
-      maxSearch > minSearch
-        ? findNearestSilencePoint(env, minSearch, maxSearch, rawMid)
-        : rawMid;
-    barriers.push(Math.max(barriers[i] + 0.15, Math.min(totalDurationSec - 0.15, b)));
+    let chosen = rawMid;
+    if (maxSearch > minSearch) {
+      // 收集所有与 [minSearch, maxSearch] 有交集的静音区
+      const candidates = allGaps.filter(
+        (g) => g.endSec >= minSearch && g.startSec <= maxSearch
+      );
+
+      if (candidates.length > 0) {
+        let bestScore = -Infinity;
+        let bestPoint = rawMid;
+
+        for (const g of candidates) {
+          const clampedMid = Math.max(minSearch, Math.min(maxSearch, g.midSec));
+          // 若 rawMid 本身就在该静音区内部，距离为 0；否则取到该静音区最近边缘的距离
+          const dist =
+            rawMid >= g.startSec && rawMid <= g.endSec
+              ? 0
+              : Math.min(Math.abs(rawMid - g.startSec), Math.abs(rawMid - g.endSec));
+
+          // 检查从 rawMid 到该静音区边缘之间是否完整跨越了独立语音岛
+          const edgeNearest =
+            rawMid < g.startSec ? g.startSec : rawMid > g.endSec ? g.endSec : rawMid;
+          const crossedIslands = countCrossedCompleteIslands(env, rawMid, edgeNearest);
+
+          const durScore = Math.min(1.5, g.durationSec) * 3.0;
+          const distPenalty = dist * 1.4;
+          const crossPenalty = crossedIslands * 4.5;
+          const score = durScore - distPenalty - crossPenalty;
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestPoint = clampedMid;
+          }
+        }
+        chosen = bestPoint;
+      } else {
+        chosen = findNearestSilencePoint(env, minSearch, maxSearch, rawMid);
+      }
+    }
+
+    barriers.push(Math.max(barriers[i] + 0.15, Math.min(totalDurationSec - 0.15, chosen)));
   }
   barriers.push(totalDurationSec);
 
@@ -1010,12 +1126,12 @@ export function snapSegmentsToSilence(
   mono: Float32Array,
   sampleRate: number,
   totalDurationSec: number,
-  segments: Array<{ startSec: number; endSec: number }>,
-  searchRadiusSec = 0.65
+  segments: Array<{ startSec: number; endSec: number }>
 ): Array<{ startSec: number; endSec: number }> {
   return refineBoundsWithLrcAnchors(mono, sampleRate, totalDurationSec, segments, {
-    searchRadiusSec,
-    prePadSec: 0.1,
+    searchLeftSec: 1.5,
+    searchRightSec: 1.0,
+    prePadSec: 0.08,
     postPadSec: 0.14,
   });
 }

@@ -568,4 +568,40 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(autoSegs).toHaveLength(2);
     expect(autoSegs[1].endSec).toBeLessThanOrEqual(6.55);
   });
+
+  it('当 LRC 锚点偏晚落入下句波形内时，应优先吸附到左侧句间大静音而非右侧词间小缝隙', () => {
+    const sr = 16000;
+    const totalSec = 24;
+    const pcm = new Float32Array(sr * totalSec);
+    // 复现 NCE1 L3 #04/#05 真实场景：
+    // #04: 11.7~14.2 | 句间大静音 14.2~16.7 (2.5s) | #05: 16.7~17.8 + 0.2s词间缝隙 + 18.0~20.0
+    const ranges: Array<[number, number]> = [
+      [11.7, 14.2],
+      [16.7, 17.8],
+      [18.0, 20.0],
+      [22.1, 23.2],
+    ];
+    for (const [s, e] of ranges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.26 * Math.sin(i * 0.13);
+      }
+    }
+
+    // LRC 原始锚点：17.56 落在了 16.7~17.8 波形内部（偏晚 0.86s）
+    const refined = snapSegmentsToSilence(pcm, sr, totalSec, [
+      { startSec: 11.71, endSec: 17.56 },
+      { startSec: 17.56, endSec: 22.0 },
+      { startSec: 22.0, endSec: 24.0 },
+    ]);
+
+    expect(refined).toHaveLength(3);
+    // #04 必须在 14.2~14.5 结束，绝不能把 16.7~17.8 吃进来
+    expect(refined[0].endSec).toBeGreaterThanOrEqual(14.2);
+    expect(refined[0].endSec).toBeLessThanOrEqual(14.55);
+    // #05 必须完整包含 16.7~20.0
+    expect(refined[1].startSec).toBeLessThanOrEqual(16.7);
+    expect(refined[1].startSec).toBeGreaterThanOrEqual(15.2);
+    expect(refined[1].endSec).toBeGreaterThanOrEqual(20.0);
+    expect(refined[1].endSec).toBeLessThanOrEqual(20.4);
+  });
 });
