@@ -30,12 +30,11 @@ import {
   splitSentences,
 } from '../utils/lessonImporter';
 import {
+  alignAudioToTargetSentences,
   alignSentencesWithWhisperWords,
   autoSegmentBySilence,
-  computeAutoSliceBoundaries,
   decodeAndConcatAudioBlobs,
   decodeLessonAudioFile,
-  extractFrameEnergies,
   groupWhisperChunksIntoSentences,
   sliceSingleSegment,
   snapSegmentsToSilence,
@@ -607,18 +606,16 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     }
   };
 
-  /** 纯离线静音谷兜底切分：无需下载 Whisper 模型，直接按能量静音谷对齐已有课文 */
+  /** 句数约束的语音岛精准对齐：100% 与已有课文/LRC 句数 1:1 一致，且起终点落在平坦无波静音区 */
   const handleOfflineSilenceSliceFromData = (data: DecodedLessonAudio) => {
     if (referenceSentences.length === 0) return;
     setError(null);
     setAudioAlignMode('existing');
-    const energies = extractFrameEnergies(data.mono, data.sampleRate, 0.02);
-    const bounds = computeAutoSliceBoundaries(
-      energies,
-      0.02,
+    const bounds = alignAudioToTargetSentences(
+      data.mono,
+      data.sampleRate,
       data.durationSec,
-      referenceSentences.map((s) => s.en),
-      0
+      referenceSentences.map((s) => s.en)
     );
     const next: EditableAudioRow[] = bounds.map((b, idx) => {
       const seg = sliceSingleSegment(data, idx, b.startSec, b.endSec);
@@ -630,6 +627,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       };
     });
     replaceAudioRows(next);
+    if (next[0]) setSelectedAudioUid(next[0].uid);
   };
 
   const handleOfflineSilenceSlice = () => {
@@ -754,6 +752,11 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     });
     replaceAudioRows(next);
     if (next[0]) setSelectedAudioUid(next[0].uid);
+    if (referenceSentences.length > 0 && bounds.length !== referenceSentences.length) {
+      setError(
+        `自由断句切出 ${bounds.length} 段（与已有课文 ${referenceSentences.length} 句数量不一致），请点击「对齐已有课文 (${referenceSentences.length}句)」自动合并/对齐为 1:1 精确句数！`
+      );
+    }
   };
 
   /** 在指定时间点（如波形指针处）将覆盖该时间点的句子一分为二 */

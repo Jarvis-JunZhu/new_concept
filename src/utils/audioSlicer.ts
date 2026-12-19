@@ -1046,15 +1046,166 @@ export function autoSegmentBySilence(
 
     const prevEnd = segments.length > 0 ? segments[segments.length - 1].endSec : 0;
     const startSec = Number(
-      Math.max(prevEnd, prevMid, curr.startSec - 0.08).toFixed(2)
+      Math.max(prevEnd, prevMid, curr.startSec - 0.1).toFixed(2)
     );
     const endSec = Number(
-      Math.min(totalDurationSec, nextMid, Math.max(startSec + 0.15, curr.endSec + 0.12)).toFixed(2)
+      Math.min(totalDurationSec, nextMid, Math.max(startSec + 0.15, curr.endSec + 0.14)).toFixed(2)
     );
 
     if (endSec - startSec >= 0.2) {
       segments.push({ startSec, endSec });
     }
+  }
+
+  return segments;
+}
+
+/**
+ * 已知目标句数（如 LRC / 已有课文共 N 句）的语音岛精准对齐算法：
+ * 1. 先提取整篇所有真实有波语音岛（Speech Islands）；
+ * 2. 若岛数 > N：迭代合并间隔最短的一对相邻岛（如 "Listen to the tape, [停顿] then answer..." 会自动合并回 1 句！）；
+ * 3. 若岛数 < N：在相对于预期时长最偏长的岛内部，寻找最安静无波谷点拆开；
+ * 4. 最终段数 100% === N，且每段起终点均落在平坦无波静音区、前后留有自然呼吸余量（前 0.10s / 后 0.14s）。
+ */
+export function alignAudioToTargetSentences(
+  mono: Float32Array,
+  sampleRate: number,
+  totalDurationSec: number,
+  sentences: string[]
+): Array<{ startSec: number; endSec: number }> {
+  const targetCount = sentences.length;
+  if (mono.length === 0 || targetCount === 0 || totalDurationSec <= 0.2) return [];
+
+  const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
+  const { energies, frameSec, quietThresh, speechThresh, frameCount } = env;
+
+  // 1. 提取所有原始语音岛
+  const islands: Array<{ startSec: number; endSec: number }> = [];
+  let inSpeech = false;
+  let startF = 0;
+  let quietCount = 0;
+  const releaseFrames = Math.max(3, Math.round(0.08 / frameSec));
+
+  for (let f = 0; f < frameCount; f++) {
+    const e = energies[f];
+    if (!inSpeech) {
+      if (e >= speechThresh) {
+        inSpeech = true;
+        let backF = f;
+        while (backF > 0 && energies[backF - 1] > quietThresh) backF--;
+        startF = backF;
+        quietCount = 0;
+      }
+    } else {
+      if (e <= quietThresh) {
+        quietCount++;
+        if (quietCount >= releaseFrames) {
+          const endF = Math.max(startF + 1, f - quietCount + 1);
+          if ((endF - startF) * frameSec >= 0.12) {
+            islands.push({
+              startSec: startF * frameSec,
+              endSec: endF * frameSec,
+            });
+          }
+          inSpeech = false;
+          quietCount = 0;
+        }
+      } else {
+        quietCount = 0;
+      }
+    }
+  }
+  if (inSpeech) {
+    const endF = frameCount - quietCount;
+    if ((endF - startF) * frameSec >= 0.12) {
+      islands.push({
+        startSec: startF * frameSec,
+        endSec: Math.min(totalDurationSec, endF * frameSec),
+      });
+    }
+  }
+
+  // 若未能提取到任何语音岛，退回按权重比例切分
+  if (islands.length === 0) {
+    return computeAutoSliceBoundaries(
+      extractFrameEnergies(mono, sampleRate, 0.02),
+      0.02,
+      totalDurationSec,
+      sentences,
+      0
+    );
+  }
+
+  // 2. 若岛数 > targetCount：反复合并停顿最短的一对相邻语音岛
+  while (islands.length > targetCount) {
+    let bestIdx = 0;
+    let bestGap = Infinity;
+    for (let i = 0; i < islands.length - 1; i++) {
+      const gap = islands[i + 1].startSec - islands[i].endSec;
+      if (gap < bestGap) {
+        bestGap = gap;
+        bestIdx = i;
+      }
+    }
+    islands[bestIdx] = {
+      startSec: islands[bestIdx].startSec,
+      endSec: islands[bestIdx + 1].endSec,
+    };
+    islands.splice(bestIdx + 1, 1);
+  }
+
+  // 3. 若岛数 < targetCount：在最长的语音岛内部找最安静无波谷点拆开
+  const weights = sentences.map(estimateSentenceWeight);
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+  while (islands.length < targetCount) {
+    let bestIdx = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < islands.length; i++) {
+      const dur = islands[i].endSec - islands[i].startSec;
+      if (dur < 0.8) continue;
+      // 优先拆绝对时长更长、且相对于权重占比偏大的岛
+      const expectedShare = (weights[Math.min(i, weights.length - 1)] / totalWeight) * totalDurationSec;
+      const score = dur - expectedShare * 0.45;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    const target = islands[bestIdx];
+    const dur = target.endSec - target.startSec;
+    if (dur < 0.5) break;
+
+    const mid = (target.startSec + target.endSec) / 2;
+    const cut = findBestSilencePoint(
+      env,
+      target.startSec + Math.max(0.25, dur * 0.18),
+      target.endSec - Math.max(0.25, dur * 0.18),
+      mid
+    );
+    if (cut <= target.startSec + 0.15 || cut >= target.endSec - 0.15) break;
+
+    islands.splice(
+      bestIdx,
+      1,
+      { startSec: target.startSec, endSec: cut },
+      { startSec: cut, endSec: target.endSec }
+    );
+  }
+
+  // 4. 收边留余量：起终点均落在无波静音区内（前留 0.10s / 后留 0.14s）且绝不交叉
+  const segments: Array<{ startSec: number; endSec: number }> = [];
+  for (let i = 0; i < islands.length; i++) {
+    const curr = islands[i];
+    const prevMid = i > 0 ? (islands[i - 1].endSec + curr.startSec) / 2 : 0;
+    const nextMid =
+      i < islands.length - 1 ? (curr.endSec + islands[i + 1].startSec) / 2 : totalDurationSec;
+
+    const prevEnd = segments.length > 0 ? segments[segments.length - 1].endSec : 0;
+    const startSec = Number(Math.max(prevEnd, prevMid, curr.startSec - 0.1).toFixed(2));
+    const endSec = Number(
+      Math.min(totalDurationSec, nextMid, Math.max(startSec + 0.15, curr.endSec + 0.14)).toFixed(2)
+    );
+    segments.push({ startSec, endSec });
   }
 
   return segments;

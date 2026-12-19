@@ -24,6 +24,7 @@ import {
   trimPcmSilence,
 } from './audioMerger';
 import {
+  alignAudioToTargetSentences,
   alignSentencesWithWhisperWords,
   autoSegmentBySilence,
   computeAutoSliceBoundaries,
@@ -504,5 +505,37 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(snapped[1].endSec).toBeLessThanOrEqual(6.5);
     expect(snapped[2].startSec).toBeGreaterThanOrEqual(6.8);
     expect(snapped[2].startSec).toBeLessThanOrEqual(7.25);
+  });
+
+  it('alignAudioToTargetSentences 应自动合并句内短停顿，确保段数 100% 等于目标句数', () => {
+    const sr = 16000;
+    const totalSec = 10;
+    const pcm = new Float32Array(sr * totalSec);
+    // 4 个语音岛，但中间两个岛之间只有 0.35s 短停顿（同一句内停顿），目标句数 = 3
+    const ranges: Array<[number, number]> = [
+      [0.4, 2.0],
+      [3.0, 4.4],
+      [4.75, 6.2],
+      [7.4, 9.2],
+    ];
+    for (const [s, e] of ranges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.12);
+      }
+    }
+
+    const aligned = alignAudioToTargetSentences(pcm, sr, totalSec, [
+      'Lesson 5.',
+      'Listen to the tape then answer this question.',
+      'Good morning.',
+    ]);
+
+    expect(aligned).toHaveLength(3);
+    // 第 2 段应自动合并 [3.0, 4.4] 和 [4.75, 6.2]
+    expect(aligned[1].startSec).toBeLessThanOrEqual(3.0);
+    expect(aligned[1].endSec).toBeGreaterThanOrEqual(6.2);
+    // 第 3 段应精准覆盖 [7.4, 9.2]
+    expect(aligned[2].startSec).toBeLessThanOrEqual(7.4);
+    expect(aligned[2].endSec).toBeGreaterThanOrEqual(9.2);
   });
 });
