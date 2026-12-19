@@ -332,14 +332,27 @@ export const AudioWaveformEditor: React.FC<AudioWaveformEditorProps> = ({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = hitTestEdge(e.clientX);
     if (hit) {
-      const row = rows.find((r) => r.uid === hit.uid);
-      if (!row) return;
+      const rowIdx = rows.findIndex((r) => r.uid === hit.uid);
+      if (rowIdx < 0) return;
+      const row = rows[rowIdx];
+      const prevRow = rowIdx > 0 ? rows[rowIdx - 1] : null;
+      const nextRow = rowIdx < rows.length - 1 ? rows[rowIdx + 1] : null;
+      const minStartAllowed = prevRow ? Math.max(0, prevRow.endSec) : 0;
+      const maxEndAllowed = nextRow ? Math.min(duration, nextRow.startSec) : duration;
+
       onSelectRow(row.uid);
       dragStateRef.current = {
         uid: row.uid,
         edge: hit.edge,
-        minSec: hit.edge === 'start' ? 0 : row.startSec + 0.15,
-        maxSec: hit.edge === 'start' ? row.endSec - 0.15 : duration,
+        // 严格防交叉：当前句起点不得早于上一句终点，终点不得晚于下一句起点
+        minSec:
+          hit.edge === 'start'
+            ? Math.min(minStartAllowed, Math.max(0, row.endSec - 0.15))
+            : row.startSec + 0.15,
+        maxSec:
+          hit.edge === 'start'
+            ? row.endSec - 0.15
+            : Math.max(maxEndAllowed, Math.min(duration, row.startSec + 0.15)),
         currentSec: hit.sec,
         origStart: row.startSec,
         origEnd: row.endSec,

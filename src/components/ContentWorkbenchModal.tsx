@@ -655,15 +655,28 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const handleUpdateBoundary = (uid: string, nextStart: number, nextEnd: number) => {
     if (!decoded) return;
     stopSegPreview();
-    const safeStart = Number(Math.max(0, Math.min(decoded.durationSec - 0.15, nextStart)).toFixed(2));
-    const safeEnd = Number(Math.max(safeStart + 0.15, Math.min(decoded.durationSec, nextEnd)).toFixed(2));
-    setAudioRows((prev) =>
-      prev.map((row, idx) => {
+    setAudioRows((prev) => {
+      const targetIdx = prev.findIndex((r) => r.uid === uid);
+      if (targetIdx < 0) return prev;
+      const prevRow = targetIdx > 0 ? prev[targetIdx - 1] : null;
+      const nextRow = targetIdx < prev.length - 1 ? prev[targetIdx + 1] : null;
+
+      // 严格防交叉：当前句起点 >= 上一句终点，当前句终点 <= 下一句起点
+      const minStartAllowed = prevRow ? Math.max(0, prevRow.endSec) : 0;
+      const maxEndAllowed = nextRow ? Math.min(decoded.durationSec, nextRow.startSec) : decoded.durationSec;
+
+      const clampedStartMax = Math.max(minStartAllowed, Math.min(decoded.durationSec - 0.15, nextEnd - 0.15));
+      const safeStart = Number(Math.max(minStartAllowed, Math.min(clampedStartMax, nextStart)).toFixed(2));
+      const clampedEndMin = Math.min(maxEndAllowed, safeStart + 0.15);
+      const safeEnd = Number(Math.max(clampedEndMin, Math.min(maxEndAllowed, nextEnd)).toFixed(2));
+
+      return prev.map((row, idx) => {
         if (row.uid !== uid) return row;
+        if (row.startSec === safeStart && row.endSec === safeEnd) return row;
         URL.revokeObjectURL(row.url);
         return { ...row, ...sliceSingleSegment(decoded, idx, safeStart, safeEnd) };
-      })
-    );
+      });
+    });
   };
 
   const handleAdjustAudioBoundary = (uid: string, field: 'startSec' | 'endSec', delta: number) => {
@@ -1673,8 +1686,11 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                                 <input
                                   type="number"
                                   step="0.05"
-                                  min={0}
-                                  max={Math.max(0, Number((row.endSec - 0.15).toFixed(2)))}
+                                  min={idx > 0 ? audioRows[idx - 1].endSec : 0}
+                                  max={Math.max(
+                                    idx > 0 ? audioRows[idx - 1].endSec : 0,
+                                    Number((row.endSec - 0.15).toFixed(2))
+                                  )}
                                   value={row.startSec}
                                   onChange={(e) => {
                                     const v = Number(e.target.value);
@@ -1690,7 +1706,11 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                                   type="number"
                                   step="0.05"
                                   min={Number((row.startSec + 0.15).toFixed(2))}
-                                  max={Number(decoded.durationSec.toFixed(2))}
+                                  max={
+                                    idx < audioRows.length - 1
+                                      ? audioRows[idx + 1].startSec
+                                      : Number(decoded.durationSec.toFixed(2))
+                                  }
                                   value={row.endSec}
                                   onChange={(e) => {
                                     const v = Number(e.target.value);
