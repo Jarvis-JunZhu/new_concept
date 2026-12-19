@@ -71,7 +71,8 @@ export const AudioWaveformEditor: React.FC<AudioWaveformEditorProps> = ({
   } | null>(null);
 
   const duration = Math.max(0.1, decoded.durationSec);
-  const canvasWidth = Math.max(containerWidth, Math.round(containerWidth * zoom));
+  const canvasWidth =
+    zoom === 1 ? containerWidth : Math.max(containerWidth, Math.round(containerWidth * zoom));
   const canvasHeight = 136;
   const rulerHeight = 22;
 
@@ -503,7 +504,9 @@ export const AudioWaveformEditor: React.FC<AudioWaveformEditorProps> = ({
       {/* 可缩放、可横向滚动的完整波形 Canvas */}
       <div
         ref={scrollBoxRef}
-        className="w-full overflow-x-auto rounded-xl border border-slate-700/60 bg-[#0b1322]"
+        className={`w-full rounded-xl border border-slate-700/60 bg-[#0b1322] ${
+          zoom > 1 ? 'overflow-x-auto' : 'overflow-x-hidden'
+        }`}
       >
         <canvas
           ref={canvasRef}

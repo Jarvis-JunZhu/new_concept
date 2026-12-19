@@ -1364,10 +1364,10 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
         {/* ==================== 模式 2：上传音频自动识别文字 + 人工校准 + 自动翻译 ==================== */}
         {mode === 'audio' && (
           <form onSubmit={handleSubmitAudio} className="flex-1 flex flex-col min-h-0">
-            <div className="flex-1 overflow-y-auto p-6 space-y-4">
-              {/* 操作工具条 */}
+            <div className="flex-1 min-h-0 flex flex-col p-4 sm:p-5 gap-3 overflow-hidden">
+              {/* 操作工具条（固定在顶部） */}
               <div
-                className="p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3"
+                className="p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-2.5 shrink-0"
                 style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
               >
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -1631,20 +1631,22 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 </div>
               ) : decoded && audioRows.length > 0 ? (
                 <>
-                  {/* 完整交互式波形图断句台 */}
-                  <AudioWaveformEditor
-                    decoded={decoded}
-                    fullAudioUrl={fullAudioUrl}
-                    rows={audioRows}
-                    selectedUid={selectedAudioUid ?? audioRows[0]?.uid ?? null}
-                    onSelectRow={(uid) => setSelectedAudioUid(uid)}
-                    onBoundaryChange={handleUpdateBoundary}
-                    onSplitAtTime={handleSplitAtTime}
-                    onAddAtTime={handleAddAtTime}
-                  />
+                  {/* 完整交互式波形图断句台（固定在顶部，不随句子列表滚动） */}
+                  <div className="shrink-0">
+                    <AudioWaveformEditor
+                      decoded={decoded}
+                      fullAudioUrl={fullAudioUrl}
+                      rows={audioRows}
+                      selectedUid={selectedAudioUid ?? audioRows[0]?.uid ?? null}
+                      onSelectRow={(uid) => setSelectedAudioUid(uid)}
+                      onBoundaryChange={handleUpdateBoundary}
+                      onSplitAtTime={handleSplitAtTime}
+                      onAddAtTime={handleAddAtTime}
+                    />
+                  </div>
 
-                  {/* 逐句校准卡片 */}
-                  <div className="space-y-2.5">
+                  {/* 逐句校准卡片（独立上下滚动） */}
+                  <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-2.5 pb-1">
                     {audioRows.map((row, idx) => {
                       const isPlayingThis = playingUid === row.uid;
                       const isSelected = selectedAudioUid === row.uid;
