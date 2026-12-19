@@ -36,8 +36,8 @@ import {
   decodeAndConcatAudioBlobs,
   decodeLessonAudioFile,
   groupWhisperChunksIntoSentences,
+  refineBoundsWithLrcAnchors,
   sliceSingleSegment,
-  snapSegmentsToSilence,
   type AudioSliceSegment,
   type DecodedLessonAudio,
 } from '../utils/audioSlicer';
@@ -81,6 +81,9 @@ interface EditableAudioRow extends AudioSliceSegment {
   en: string;
   zh: string;
   matchedOriginalEn?: string;
+  /** 原始 LRC 或云端导入的时间锚点，用于多次「吸附无波区」时始终锚定原句位置、防止漂移 */
+  anchorStartSec?: number;
+  anchorEndSec?: number;
 }
 
 function findBestRef(recognizedEn: string, existing: SentenceItem[]): SentenceItem | null {
@@ -288,6 +291,8 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
           en: orig?.en ?? '',
           zh: orig?.zh && orig.zh !== '（未提供对应中文翻译）' ? orig.zh : '',
           matchedOriginalEn: orig?.en,
+          anchorStartSec: b.startSec,
+          anchorEndSec: b.endSec,
         };
       });
       replaceAudioRows(nextRows);
@@ -475,7 +480,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     if (fileName) setLrcFileName(fileName);
     setPendingLrcText(null);
 
-    const snapped = snapSegmentsToSilence(
+    const snapped = refineBoundsWithLrcAnchors(
       data.mono,
       data.sampleRate,
       data.durationSec,
@@ -493,6 +498,8 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
         en: seg.en,
         zh: seg.zh || fallbackZh,
         matchedOriginalEn: ref?.en,
+        anchorStartSec: seg.startSec,
+        anchorEndSec: seg.endSec,
       };
     });
     replaceAudioRows(next);
@@ -696,16 +703,19 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     }
   };
 
-  /** 一键将当前所有句子的起止边界精准吸附到无波静音区（保留句子数与文字完全不变） */
+  /** 一键基于 LRC/原始锚点 + 静音区局部精修（保留句数与文字 100% 不变，绝不跨句错位） */
   const handleSnapAllToSilence = () => {
     if (!decoded || audioRows.length === 0) return;
     setError(null);
     stopSegPreview();
-    const snapped = snapSegmentsToSilence(
+    const snapped = refineBoundsWithLrcAnchors(
       decoded.mono,
       decoded.sampleRate,
       decoded.durationSec,
-      audioRows.map((r) => ({ startSec: r.startSec, endSec: r.endSec }))
+      audioRows.map((r) => ({
+        startSec: r.anchorStartSec ?? r.startSec,
+        endSec: r.anchorEndSec ?? r.endSec,
+      }))
     );
     setAudioRows((prev) =>
       prev.map((row, idx) => {

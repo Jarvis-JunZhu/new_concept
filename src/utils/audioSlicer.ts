@@ -871,6 +871,72 @@ function findNearestSilencePoint(
 }
 
 /**
+ * LRC 锚点引导 + 静音区局部精修（核心方案）：
+ * 以每句 LRC 的原始起止时间为锚点限定搜索范围（绝对不会跨句错位），
+ * 再用 10ms 双阈值静音检测把起终点拉到平坦无波静音区并留出自然余量（前 0.10s / 后 0.14s）。
+ */
+export function refineBoundsWithLrcAnchors(
+  mono: Float32Array,
+  sampleRate: number,
+  totalDurationSec: number,
+  anchors: Array<{ startSec: number; endSec: number }>,
+  options?: {
+    searchRadiusSec?: number;
+    prePadSec?: number;
+    postPadSec?: number;
+  }
+): Array<{ startSec: number; endSec: number }> {
+  if (mono.length === 0 || anchors.length === 0) return anchors;
+  const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
+  const searchRadiusSec = options?.searchRadiusSec ?? 0.7;
+  const prePadSec = options?.prePadSec ?? 0.1;
+  const postPadSec = options?.postPadSec ?? 0.14;
+
+  // 1. 计算相邻两句锚点之间的安全无波隔离点 barriers（严格限定在当前锚点邻域内，绝不跨越语音岛）
+  const barriers: number[] = [0];
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const curr = anchors[i];
+    const next = anchors[i + 1];
+    const currDur = Math.max(0.2, curr.endSec - curr.startSec);
+    const nextDur = Math.max(0.2, next.endSec - next.startSec);
+    const rawMid = (curr.endSec + next.startSec) / 2;
+
+    // 搜索区间不超过当前句/下句自身长度的 45%，从数学上杜绝跳过整句
+    const leftLimit = curr.startSec + Math.min(currDur * 0.55, Math.max(0.2, currDur - 0.15));
+    const rightLimit = next.endSec - Math.min(nextDur * 0.55, Math.max(0.2, nextDur - 0.15));
+
+    const minSearch = Math.max(
+      barriers[i] + 0.15,
+      Math.max(leftLimit, rawMid - searchRadiusSec)
+    );
+    const maxSearch = Math.min(
+      totalDurationSec - 0.15,
+      Math.min(rightLimit, rawMid + searchRadiusSec)
+    );
+
+    const b =
+      maxSearch > minSearch
+        ? findNearestSilencePoint(env, minSearch, maxSearch, rawMid)
+        : rawMid;
+    barriers.push(Math.max(barriers[i] + 0.15, Math.min(totalDurationSec - 0.15, b)));
+  }
+  barriers.push(totalDurationSec);
+
+  // 2. 在每句的安全区间 [barrier[i], barrier[i+1]] 内收边到紧贴人声边缘的无波处并留余量
+  const result: Array<{ startSec: number; endSec: number }> = [];
+  for (let i = 0; i < anchors.length; i++) {
+    const trimmed = trimToSpeechEdges(env, barriers[i], barriers[i + 1], prePadSec, postPadSec);
+    const prevEnd = i > 0 ? result[i - 1].endSec : 0;
+    const startSec = Number(Math.max(prevEnd, trimmed.startSec).toFixed(2));
+    const endSec = Number(
+      Math.max(startSec + 0.15, Math.min(barriers[i + 1], trimmed.endSec)).toFixed(2)
+    );
+    result.push({ startSec, endSec });
+  }
+  return result;
+}
+
+/**
  * 一键将已有句子的起止边界精准吸附到最近的无波静音区：
  * 保留句子数量和文字 100% 不变，绝不跨越语音岛造成错位或全无音区
  */
@@ -881,43 +947,11 @@ export function snapSegmentsToSilence(
   segments: Array<{ startSec: number; endSec: number }>,
   searchRadiusSec = 0.65
 ): Array<{ startSec: number; endSec: number }> {
-  if (mono.length === 0 || segments.length === 0) return segments;
-  const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
-
-  // 1. 计算相邻两句之间的绝对安全无波隔离点 barriers（只取最近静音，绝不跨越语音岛）
-  const barriers: number[] = [0];
-  for (let i = 0; i < segments.length - 1; i++) {
-    const curr = segments[i];
-    const next = segments[i + 1];
-    const rawMid = (curr.endSec + next.startSec) / 2;
-    const minSearch = Math.max(
-      barriers[i] + 0.2,
-      Math.max(curr.startSec + 0.2, rawMid - searchRadiusSec)
-    );
-    const maxSearch = Math.min(
-      totalDurationSec - 0.2,
-      Math.min(next.endSec - 0.2, rawMid + searchRadiusSec)
-    );
-    const b =
-      maxSearch > minSearch
-        ? findNearestSilencePoint(env, minSearch, maxSearch, rawMid)
-        : rawMid;
-    barriers.push(Math.max(barriers[i] + 0.15, Math.min(totalDurationSec - 0.15, b)));
-  }
-  barriers.push(totalDurationSec);
-
-  // 2. 在各自的安全区间 [barrier[i], barrier[i+1]] 内收边到紧贴人声的无波处
-  const result: Array<{ startSec: number; endSec: number }> = [];
-  for (let i = 0; i < segments.length; i++) {
-    const trimmed = trimToSpeechEdges(env, barriers[i], barriers[i + 1], 0.08, 0.12);
-    const prevEnd = i > 0 ? result[i - 1].endSec : 0;
-    const startSec = Number(Math.max(prevEnd, trimmed.startSec).toFixed(2));
-    const endSec = Number(
-      Math.max(startSec + 0.15, Math.min(barriers[i + 1], trimmed.endSec)).toFixed(2)
-    );
-    result.push({ startSec, endSec });
-  }
-  return result;
+  return refineBoundsWithLrcAnchors(mono, sampleRate, totalDurationSec, segments, {
+    searchRadiusSec,
+    prePadSec: 0.1,
+    postPadSec: 0.14,
+  });
 }
 
 /**
