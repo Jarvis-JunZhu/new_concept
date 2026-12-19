@@ -784,20 +784,107 @@ function trimToSpeechEdges(
 }
 
 /**
- * 一键将已有句子的起止边界精准吸附到无波静音区：
- * 保留句子数量和文字 100% 不变，修正 LRC/人工导入的偏移切点，并严格保证相邻句不交叉
+ * 在 preferredSec 附近寻找距离最近的无波静音区中点（绝不因远处静音更长而跨越语音岛）：
+ * 1. 若 preferredSec 本身已在无波静音区，直接取当前连续静音段中点；
+ * 2. 若 preferredSec 切在了波形内，向左/向右分别搜索第一个连续静音段，取距离最近者的中点。
+ */
+function findNearestSilencePoint(
+  env: SpeechEnvelope,
+  minSec: number,
+  maxSec: number,
+  preferredSec: number
+): number {
+  const { energies, frameSec, quietThresh, frameCount } = env;
+  const fMin = Math.max(0, Math.floor(minSec / frameSec));
+  const fMax = Math.min(frameCount - 1, Math.ceil(maxSec / frameSec));
+  if (fMax <= fMin) return preferredSec;
+
+  const pF = Math.max(fMin, Math.min(fMax, Math.round(preferredSec / frameSec)));
+  const minGapFrames = Math.max(4, Math.round(0.06 / frameSec));
+
+  // 情况 1：当前位置已经处于无波静音中，直接扩展得到整段静音的中点（零跨越风险）
+  if (energies[pF] <= quietThresh) {
+    let l = pF;
+    while (l > fMin && energies[l - 1] <= quietThresh) l--;
+    let r = pF;
+    while (r < fMax && energies[r + 1] <= quietThresh) r++;
+    return ((l + r) / 2) * frameSec;
+  }
+
+  // 情况 2：当前切点落在了波形上，分别向左、向右找第一个连续无波静音段
+  let leftCand: { midSec: number; dist: number } | null = null;
+  let f = pF - 1;
+  while (f >= fMin) {
+    if (energies[f] <= quietThresh) {
+      const r = f;
+      while (f > fMin && energies[f - 1] <= quietThresh) f--;
+      const l = f;
+      if (r - l + 1 >= minGapFrames) {
+        const midSec = ((l + r) / 2) * frameSec;
+        leftCand = { midSec, dist: Math.abs(preferredSec - r * frameSec) };
+        break;
+      }
+    }
+    f--;
+  }
+
+  let rightCand: { midSec: number; dist: number } | null = null;
+  f = pF + 1;
+  while (f <= fMax) {
+    if (energies[f] <= quietThresh) {
+      const l = f;
+      while (f < fMax && energies[f + 1] <= quietThresh) f++;
+      const r = f;
+      if (r - l + 1 >= minGapFrames) {
+        const midSec = ((l + r) / 2) * frameSec;
+        rightCand = { midSec, dist: Math.abs(l * frameSec - preferredSec) };
+        break;
+      }
+    }
+    f++;
+  }
+
+  if (leftCand && rightCand) {
+    return leftCand.dist <= rightCand.dist ? leftCand.midSec : rightCand.midSec;
+  }
+  if (leftCand) return leftCand.midSec;
+  if (rightCand) return rightCand.midSec;
+
+  // 兜底：若范围内确实没有纯静音段，寻找局部最小能量谷点（仅限小窗口）
+  let minWindowE = Infinity;
+  let minIdx = pF;
+  const win = 4;
+  for (let k = fMin; k <= fMax; k++) {
+    let sum = 0;
+    let cnt = 0;
+    for (let j = Math.max(fMin, k - win); j <= Math.min(fMax, k + win); j++) {
+      sum += energies[j];
+      cnt++;
+    }
+    const avg = sum / Math.max(1, cnt);
+    if (avg < minWindowE) {
+      minWindowE = avg;
+      minIdx = k;
+    }
+  }
+  return minIdx * frameSec;
+}
+
+/**
+ * 一键将已有句子的起止边界精准吸附到最近的无波静音区：
+ * 保留句子数量和文字 100% 不变，绝不跨越语音岛造成错位或全无音区
  */
 export function snapSegmentsToSilence(
   mono: Float32Array,
   sampleRate: number,
   totalDurationSec: number,
   segments: Array<{ startSec: number; endSec: number }>,
-  searchRadiusSec = 1.1
+  searchRadiusSec = 0.65
 ): Array<{ startSec: number; endSec: number }> {
   if (mono.length === 0 || segments.length === 0) return segments;
   const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
 
-  // 1. 计算相邻两句之间的绝对安全无波隔离点 barriers
+  // 1. 计算相邻两句之间的绝对安全无波隔离点 barriers（只取最近静音，绝不跨越语音岛）
   const barriers: number[] = [0];
   for (let i = 0; i < segments.length - 1; i++) {
     const curr = segments[i];
@@ -805,15 +892,15 @@ export function snapSegmentsToSilence(
     const rawMid = (curr.endSec + next.startSec) / 2;
     const minSearch = Math.max(
       barriers[i] + 0.2,
-      Math.max(curr.startSec + 0.25, rawMid - searchRadiusSec)
+      Math.max(curr.startSec + 0.2, rawMid - searchRadiusSec)
     );
     const maxSearch = Math.min(
       totalDurationSec - 0.2,
-      Math.min(next.endSec - 0.25, rawMid + searchRadiusSec)
+      Math.min(next.endSec - 0.2, rawMid + searchRadiusSec)
     );
     const b =
       maxSearch > minSearch
-        ? findBestSilencePoint(env, minSearch, maxSearch, rawMid)
+        ? findNearestSilencePoint(env, minSearch, maxSearch, rawMid)
         : rawMid;
     barriers.push(Math.max(barriers[i] + 0.15, Math.min(totalDurationSec - 0.15, b)));
   }
