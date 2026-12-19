@@ -17,8 +17,4 @@ database_id = "e01ed157-b4d1-4c51-ae0a-ea2e5e009f46"
 binding = "AUDIO_BUCKET"
 bucket_name = "echostudio-audio"
 
-# 管理员密钥哈希（PBKDF2-SHA256 + 随机盐，避免明文写入仓库，且部署时无需重复配置）
-[vars]
-ADMIN_KEY_HASH = "pbkdf2-sha256$100000$69a4aa9734a7fb71657e501dcb013432$d311b890fc10f3847284f791442c8f55a33f252ca223df69e50394ab7301f832"
-
-# 提示：若需使用明文覆盖或更换为强密码，也可直接在 Cloudflare 控制台 -> 设置 ->「变量和密钥」中添加 ADMIN_KEY（Secret 会优先于 ADMIN_KEY_HASH 生效）。
+# 提示：ADMIN_KEY 属于敏感密钥，请勿写入此文件，直接在 Cloudflare 控制台 -> 设置 ->「变量和密钥」中添加 Secret（只需配置一次，推送代码不会被覆盖）。
