@@ -538,4 +538,34 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(aligned[2].startSec).toBeLessThanOrEqual(7.4);
     expect(aligned[2].endSec).toBeGreaterThanOrEqual(9.2);
   });
+
+  it('LRC 锚点精修与自由断句应自动剔除结尾孤立的“叮”提示音', () => {
+    const sr = 16000;
+    const totalSec = 10;
+    const pcm = new Float32Array(sr * totalSec);
+    // 第 1 句 [0.5, 2.5]，第 2 句 [3.5, 6.2]，停顿 1.1s 后响一声 0.35s 的“叮” [7.3, 7.65]
+    const ranges: Array<[number, number]> = [
+      [0.5, 2.5],
+      [3.5, 6.2],
+      [7.3, 7.65],
+    ];
+    for (const [s, e] of ranges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.14);
+      }
+    }
+
+    const refined = snapSegmentsToSilence(pcm, sr, totalSec, [
+      { startSec: 0.4, endSec: 3.1 },
+      { startSec: 3.1, endSec: 10.0 },
+    ]);
+    expect(refined).toHaveLength(2);
+    // 第 2 句终点应落在 6.2 附近，绝不能把 7.3~7.65 的“叮”包进去
+    expect(refined[1].endSec).toBeGreaterThanOrEqual(6.15);
+    expect(refined[1].endSec).toBeLessThanOrEqual(6.55);
+
+    const autoSegs = autoSegmentBySilence(pcm, sr, totalSec, { minSilenceSec: 0.45 });
+    expect(autoSegs).toHaveLength(2);
+    expect(autoSegs[1].endSec).toBeLessThanOrEqual(6.55);
+  });
 });

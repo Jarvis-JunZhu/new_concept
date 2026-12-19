@@ -748,7 +748,10 @@ function findBestSilencePoint(
   return minIdx * frameSec;
 }
 
-/** 在 [minSec, maxSec] 内将起止边界收缩到紧贴真实人声边缘的无波区（前留 0.08s，后留 0.12s） */
+/**
+ * 在 [minSec, maxSec] 内将起止边界收缩到紧贴真实人声边缘的无波区（前留 0.08s，后留 0.12s），
+ * 并自动剔除末尾孤立的短促提示音（如新概念音频结尾常见的“叮”声：长静音 >= 0.55s + 短音 <= 1.2s）。
+ */
 function trimToSpeechEdges(
   env: SpeechEnvelope,
   minSec: number,
@@ -773,6 +776,30 @@ function trimToSpeechEdges(
 
   if (eF <= sF) {
     return { startSec: minSec, endSec: maxSec };
+  }
+
+  // 自动剔除末尾「长静音 + 孤立短提示音（叮~）」
+  const minChimeGapFrames = Math.round(0.55 / frameSec);
+  const maxChimeDurFrames = Math.round(1.25 / frameSec);
+  const minMainSpeechFrames = Math.round(0.35 / frameSec);
+
+  for (let pass = 0; pass < 3; pass++) {
+    let tailStart = eF;
+    while (tailStart > sF && energies[tailStart - 1] > quietThresh) tailStart--;
+    const tailDurFrames = eF - tailStart + 1;
+    if (tailDurFrames > maxChimeDurFrames) break;
+
+    let gapStart = tailStart;
+    while (gapStart > sF && energies[gapStart - 1] <= quietThresh) gapStart--;
+    const gapFrames = tailStart - gapStart;
+
+    if (gapFrames >= minChimeGapFrames && gapStart - sF >= minMainSpeechFrames) {
+      // 确认长静音前是有效人声，直接抛弃末尾孤立“叮”声
+      eF = gapStart - 1;
+      while (eF > sF && energies[eF] <= quietThresh) eF--;
+    } else {
+      break;
+    }
   }
 
   const startSec = Math.max(minSec, sF * frameSec - prePadSec);
@@ -888,8 +915,8 @@ export function refineBoundsWithLrcAnchors(
 ): Array<{ startSec: number; endSec: number }> {
   if (mono.length === 0 || anchors.length === 0) return anchors;
   const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
-  const searchRadiusSec = options?.searchRadiusSec ?? 0.7;
-  const prePadSec = options?.prePadSec ?? 0.1;
+  const searchRadiusSec = options?.searchRadiusSec ?? 0.55;
+  const prePadSec = options?.prePadSec ?? 0.08;
   const postPadSec = options?.postPadSec ?? 0.14;
 
   // 1. 计算相邻两句锚点之间的安全无波隔离点 barriers（严格限定在当前锚点邻域内，绝不跨越语音岛）
@@ -1065,6 +1092,15 @@ export function autoSegmentBySilence(
       cursor = cut;
     }
     finalIslands.push({ startSec: cursor, endSec: isl.endSec });
+  }
+
+  if (finalIslands.length >= 2) {
+    // 若最末尾是孤立短提示音（“叮”：时长 <= 1.1s 且距前句静音 >= 0.8s），自动剔除
+    const last = finalIslands[finalIslands.length - 1];
+    const prev = finalIslands[finalIslands.length - 2];
+    if (last.endSec - last.startSec <= 1.1 && last.startSec - prev.endSec >= 0.8) {
+      finalIslands.pop();
+    }
   }
 
   // 4. 在无波静音区内留出自然呼吸余量，且绝不粘连/交叉
