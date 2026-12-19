@@ -28,6 +28,7 @@ import {
   autoSegmentBySilence,
   computeAutoSliceBoundaries,
   groupWhisperChunksIntoSentences,
+  snapSegmentsToSilence,
 } from './audioSlicer';
 import { splitAudioIntoSpeechWindows } from './audioVad';
 import { parseLrcContent } from './lrcParser';
@@ -468,5 +469,40 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(segs[1].startSec).toBeGreaterThanOrEqual(segs[0].endSec);
     expect(segs[2].startSec).toBeGreaterThanOrEqual(segs[1].endSec);
     expect(segs[2].endSec).toBeGreaterThanOrEqual(9.1);
+    // 确认起终点没有粘连，保留了句间无波静音空隙
+    expect(segs[1].startSec - segs[0].endSec).toBeGreaterThan(0.2);
+  });
+
+  it('snapSegmentsToSilence 应将偏到波形上的切点精准吸附回平坦无波静音区', () => {
+    const sr = 16000;
+    const totalSec = 10;
+    const pcm = new Float32Array(sr * totalSec);
+    const ranges: Array<[number, number]> = [
+      [0.5, 2.8],
+      [3.8, 6.2],
+      [7.2, 9.4],
+    ];
+    for (const [s, e] of ranges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.28 * Math.sin(i * 0.12);
+      }
+    }
+
+    // 模拟 LRC 切偏且粘连的初始边界（例如 3.9 切进了第 2 句波形里）
+    const snapped = snapSegmentsToSilence(pcm, sr, totalSec, [
+      { startSec: 0, endSec: 3.9 },
+      { startSec: 3.9, endSec: 6.1 },
+      { startSec: 6.1, endSec: 10 },
+    ]);
+
+    expect(snapped).toHaveLength(3);
+    // 第 1 句终点和第 2 句起点应回到 2.8~3.8 的静音区，而不是 3.9
+    expect(snapped[0].endSec).toBeLessThanOrEqual(3.2);
+    expect(snapped[1].startSec).toBeGreaterThanOrEqual(3.4);
+    expect(snapped[1].startSec).toBeLessThanOrEqual(3.85);
+    // 第 2 句终点和第 3 句起点应回到 6.2~7.2 的静音区
+    expect(snapped[1].endSec).toBeLessThanOrEqual(6.5);
+    expect(snapped[2].startSec).toBeGreaterThanOrEqual(6.8);
+    expect(snapped[2].startSec).toBeLessThanOrEqual(7.25);
   });
 });

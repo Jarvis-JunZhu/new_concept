@@ -38,6 +38,7 @@ import {
   extractFrameEnergies,
   groupWhisperChunksIntoSentences,
   sliceSingleSegment,
+  snapSegmentsToSilence,
   type AudioSliceSegment,
   type DecodedLessonAudio,
 } from '../utils/audioSlicer';
@@ -475,8 +476,16 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     if (fileName) setLrcFileName(fileName);
     setPendingLrcText(null);
 
+    const snapped = snapSegmentsToSilence(
+      data.mono,
+      data.sampleRate,
+      data.durationSec,
+      parsed.segments.map((s) => ({ startSec: s.startSec, endSec: s.endSec }))
+    );
+
     const next: EditableAudioRow[] = parsed.segments.map((seg, idx) => {
-      const sliced = sliceSingleSegment(data, idx, seg.startSec, seg.endSec);
+      const b = snapped[idx] ?? seg;
+      const sliced = sliceSingleSegment(data, idx, b.startSec, b.endSec);
       const ref = findBestRef(seg.en, referenceSentences);
       const fallbackZh = ref?.zh && ref.zh !== '（未提供对应中文翻译）' ? ref.zh : '';
       return {
@@ -689,16 +698,37 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     }
   };
 
+  /** 一键将当前所有句子的起止边界精准吸附到无波静音区（保留句子数与文字完全不变） */
+  const handleSnapAllToSilence = () => {
+    if (!decoded || audioRows.length === 0) return;
+    setError(null);
+    stopSegPreview();
+    const snapped = snapSegmentsToSilence(
+      decoded.mono,
+      decoded.sampleRate,
+      decoded.durationSec,
+      audioRows.map((r) => ({ startSec: r.startSec, endSec: r.endSec }))
+    );
+    setAudioRows((prev) =>
+      prev.map((row, idx) => {
+        const b = snapped[idx];
+        if (!b || (b.startSec === row.startSec && b.endSec === row.endSec)) return row;
+        URL.revokeObjectURL(row.url);
+        return { ...row, ...sliceSingleSegment(decoded, idx, b.startSec, b.endSec) };
+      })
+    );
+  };
+
   /** 纯静音谷自由自动断句（无需 Whisper 模型，按停顿自动切出干净句子） */
   const handleAutoSegmentBySilence = () => {
     if (!decoded) return;
     setError(null);
     stopSegPreview();
     const minSilenceSec =
-      silenceSensitivity === 'tight' ? 0.34 : silenceSensitivity === 'loose' ? 0.78 : 0.48;
+      silenceSensitivity === 'tight' ? 0.3 : silenceSensitivity === 'loose' ? 0.72 : 0.45;
     const bounds = autoSegmentBySilence(decoded.mono, decoded.sampleRate, decoded.durationSec, {
       minSilenceSec,
-      minSegmentSec: 0.85,
+      minSegmentSec: 0.7,
       maxSegmentSec: 18,
     });
     if (bounds.length === 0) {
@@ -1482,19 +1512,30 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                         style={{ color: 'var(--text-secondary)' }}
                         title="静音断句停顿灵敏度"
                       >
-                        <option value="tight">停顿紧凑 (0.34s)</option>
-                        <option value="normal">停顿标准 (0.48s)</option>
-                        <option value="loose">停顿宽松 (0.78s)</option>
+                        <option value="tight">停顿紧凑 (0.30s)</option>
+                        <option value="normal">停顿标准 (0.45s)</option>
+                        <option value="loose">停顿宽松 (0.72s)</option>
                       </select>
                       <button
                         type="button"
                         onClick={handleAutoSegmentBySilence}
                         className="px-2.5 py-1 rounded-lg font-semibold text-white bg-sky-500 hover:bg-sky-400 flex items-center gap-1 cursor-pointer"
-                        title="根据音频静音停顿自动切分句子，不依赖 AI 模型"
+                        title="基于双阈值 VAD 重新自动断句，起终点均落在无波静音区"
                       >
                         <Scissors className="w-3 h-3" />
                         <span>自动断句</span>
                       </button>
+                      {audioRows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSnapAllToSilence}
+                          className="px-2.5 py-1 rounded-lg font-semibold text-amber-400 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer"
+                          title="保留当前所有句子和文字不变，一键把每句起止边界吸附到平坦无波静音区"
+                        >
+                          <Wand2 className="w-3 h-3" />
+                          <span>吸附无波区</span>
+                        </button>
+                      )}
                       {referenceSentences.length > 0 && (
                         <button
                           type="button"
