@@ -1376,7 +1376,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
 
         {/* ==================== 模式 2：上传音频自动识别文字 + 人工校准 + 自动翻译 ==================== */}
         {mode === 'audio' && (
-          <form onSubmit={handleSubmitAudio} className="flex-1 flex flex-col min-h-0">
+          <form onSubmit={handleSubmitAudio} noValidate className="flex-1 flex flex-col min-h-0">
             <div className="flex-1 min-h-0 flex flex-col p-4 sm:p-5 gap-3 overflow-hidden">
               {/* 操作工具条（固定在顶部） */}
               <div
@@ -1685,7 +1685,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                                 <span>起</span>
                                 <input
                                   type="number"
-                                  step="0.05"
+                                  step="0.01"
                                   min={idx > 0 ? audioRows[idx - 1].endSec : 0}
                                   max={Math.max(
                                     idx > 0 ? audioRows[idx - 1].endSec : 0,
@@ -1704,7 +1704,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                                 <span>终</span>
                                 <input
                                   type="number"
-                                  step="0.05"
+                                  step="0.01"
                                   min={Number((row.startSec + 0.15).toFixed(2))}
                                   max={
                                     idx < audioRows.length - 1
