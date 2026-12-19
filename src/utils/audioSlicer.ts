@@ -952,8 +952,47 @@ export function refineBoundsWithLrcAnchors(
   // 2. 在每句的安全区间 [barrier[i], barrier[i+1]] 内收边到紧贴人声边缘的无波处并留余量
   const result: Array<{ startSec: number; endSec: number }> = [];
   for (let i = 0; i < anchors.length; i++) {
-    const trimmed = trimToSpeechEdges(env, barriers[i], barriers[i + 1], prePadSec, postPadSec);
+    const isLast = i === anchors.length - 1;
     const prevEnd = i > 0 ? result[i - 1].endSec : 0;
+
+    if (isLast) {
+      // 最后一句：从起点向右扫描，遇到连续无波静音 (>= 0.70s) 立即收尾，彻底排除结尾的“叮”声/空白/片尾音
+      const { energies, frameSec, quietThresh, speechThresh, frameCount } = env;
+      const fMin = Math.max(0, Math.floor(barriers[i] / frameSec));
+      const fMax = Math.min(frameCount - 1, Math.ceil(barriers[i + 1] / frameSec));
+      let sF = fMin;
+      while (sF < fMax && energies[sF] < speechThresh) sF++;
+      while (sF > fMin && energies[sF - 1] > quietThresh) sF--;
+
+      const endSilenceFrames = Math.round(0.7 / frameSec);
+      let quietRun = 0;
+      let eF = sF;
+      let foundEnd = false;
+      for (let f = sF; f <= fMax; f++) {
+        if (energies[f] <= quietThresh) {
+          quietRun++;
+          if (quietRun >= endSilenceFrames && f - quietRun - sF >= Math.round(0.25 / frameSec)) {
+            eF = f - quietRun;
+            foundEnd = true;
+            break;
+          }
+        } else {
+          quietRun = 0;
+          eF = f;
+        }
+      }
+      if (!foundEnd) {
+        while (eF > sF && energies[eF] <= quietThresh) eF--;
+      }
+      const startSec = Number(Math.max(prevEnd, barriers[i], sF * frameSec - prePadSec).toFixed(2));
+      const endSec = Number(
+        Math.max(startSec + 0.15, Math.min(barriers[i + 1], (eF + 1) * frameSec + postPadSec)).toFixed(2)
+      );
+      result.push({ startSec, endSec });
+      continue;
+    }
+
+    const trimmed = trimToSpeechEdges(env, barriers[i], barriers[i + 1], prePadSec, postPadSec);
     const startSec = Number(Math.max(prevEnd, trimmed.startSec).toFixed(2));
     const endSec = Number(
       Math.max(startSec + 0.15, Math.min(barriers[i + 1], trimmed.endSec)).toFixed(2)

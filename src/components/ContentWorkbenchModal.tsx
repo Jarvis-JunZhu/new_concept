@@ -659,24 +659,68 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     }
   };
 
-  /** 句数约束的语音岛精准对齐：100% 与已有课文/LRC 句数 1:1 一致，且起终点落在平坦无波静音区 */
+  /** 基于 LRC/原时间轴锚点指导音频切分（优先尊重 LRC 时间戳 + 静音区局部精修，彻底避免盲切错位） */
   const handleOfflineSilenceSliceFromData = (data: DecodedLessonAudio) => {
     if (referenceSentences.length === 0) return;
     setError(null);
     setAudioAlignMode('existing');
-    const bounds = alignAudioToTargetSentences(
-      data.mono,
-      data.sampleRate,
-      data.durationSec,
-      referenceSentences.map((s) => s.en)
+
+    // 若当前行或参考句子自带 LRC/云端时间锚点，严格以锚点时间指导切分，绝不盲目重切
+    const hasRowAnchors =
+      audioRows.length === referenceSentences.length &&
+      audioRows.every(
+        (r) => typeof r.anchorStartSec === 'number' && typeof r.anchorEndSec === 'number'
+      );
+    const hasRefAnchors = referenceSentences.every(
+      (s) => typeof s.startSec === 'number' && typeof s.endSec === 'number'
     );
+
+    const bounds = hasRowAnchors
+      ? refineBoundsWithLrcAnchors(
+          data.mono,
+          data.sampleRate,
+          data.durationSec,
+          audioRows.map((r) => ({
+            startSec: r.anchorStartSec!,
+            endSec: r.anchorEndSec!,
+          }))
+        )
+      : hasRefAnchors
+      ? refineBoundsWithLrcAnchors(
+          data.mono,
+          data.sampleRate,
+          data.durationSec,
+          referenceSentences.map((s) => ({
+            startSec: s.startSec!,
+            endSec: s.endSec!,
+          }))
+        )
+      : alignAudioToTargetSentences(
+          data.mono,
+          data.sampleRate,
+          data.durationSec,
+          referenceSentences.map((s) => s.en)
+        );
+
     const next: EditableAudioRow[] = bounds.map((b, idx) => {
       const seg = sliceSingleSegment(data, idx, b.startSec, b.endSec);
+      const anchorStart = hasRowAnchors
+        ? audioRows[idx].anchorStartSec
+        : hasRefAnchors
+        ? referenceSentences[idx].startSec
+        : undefined;
+      const anchorEnd = hasRowAnchors
+        ? audioRows[idx].anchorEndSec
+        : hasRefAnchors
+        ? referenceSentences[idx].endSec
+        : undefined;
       return {
         ...seg,
         uid: `vad-${idx}-${Date.now()}`,
         en: referenceSentences[idx]?.en ?? '',
         zh: referenceSentences[idx]?.zh ?? '',
+        anchorStartSec: anchorStart,
+        anchorEndSec: anchorEnd,
       };
     });
     replaceAudioRows(next);
@@ -1623,9 +1667,9 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                           type="button"
                           onClick={handleOfflineSilenceSlice}
                           className="px-2.5 py-1 rounded-lg font-semibold text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
-                          title={`按已有 ${referenceSentences.length} 句课文自动对齐切分`}
+                          title="以 LRC / 原时间戳为锚点指导音频切分，并在邻近无波静音区微调起止点"
                         >
-                          对齐已有课文 ({referenceSentences.length}句)
+                          按 LRC 对齐 ({referenceSentences.length}句)
                         </button>
                       )}
                     </div>
