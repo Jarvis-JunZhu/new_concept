@@ -774,12 +774,12 @@ export function refineBoundsWithLrcAnchors(
   const prePadSec = options?.prePadSec ?? 0.08;
   const postPadSec = options?.postPadSec ?? 0.14;
 
-  // 1. 提取所有原始语音岛（允许句内 0.24s 以内自然换气自动连成完整语音岛）
+  // 1. 提取所有原始语音岛（允许句内 0.28s 以内自然换气自动连成完整语音岛）
   const rawIslands: Array<{ startSec: number; endSec: number }> = [];
   let inSpeech = false;
   let startF = 0;
   let quietCount = 0;
-  const releaseFrames = Math.max(5, Math.round(0.24 / frameSec));
+  const releaseFrames = Math.max(5, Math.round(0.28 / frameSec));
 
   for (let f = 0; f < frameCount; f++) {
     const e = energies[f];
@@ -904,11 +904,15 @@ export function refineBoundsWithLrcAnchors(
         const lastIsl = islands[j - 1];
         const combinedDur = lastIsl.endSec - firstIsl.startSec;
 
-        // 合并代价：句内短停顿（0.2~0.4s）代价低，句间长停顿（>1.0s）代价高
+        // 凸合并惩罚：句内短停顿 (<=0.50s) 很容易合并；句间大静音 (>0.50s) 施加重罚，绝不把两句独立句子硬合在一起！
         let mergePenalty = 0;
         for (let m = prevJ; m < j - 1; m++) {
-          const internalGap = islands[m + 1].startSec - islands[m].endSec;
-          mergePenalty += internalGap * 1.8;
+          const internalGap = Math.max(0, islands[m + 1].startSec - islands[m].endSec);
+          if (internalGap <= 0.5) {
+            mergePenalty += internalGap * 1.2;
+          } else {
+            mergePenalty += 0.5 * 1.2 + (internalGap - 0.5) * 7.5;
+          }
         }
 
         // 时长偏差代价
