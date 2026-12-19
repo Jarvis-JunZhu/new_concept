@@ -25,6 +25,7 @@ import {
 } from './audioMerger';
 import {
   alignSentencesWithWhisperWords,
+  autoSegmentBySilence,
   computeAutoSliceBoundaries,
   groupWhisperChunksIntoSentences,
 } from './audioSlicer';
@@ -440,5 +441,32 @@ describe('数字等价比对兼容（1 与 one、5,000 与 five thousand）', ()
 
     const r3 = diffSentence('She was the first student.', 'She was the 1st student.');
     expect(r3.isExactMatch).toBe(true);
+  });
+});
+
+describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
+  it('应按静音停顿长度自动切分出对应语音片段且时间单调不重叠', () => {
+    const sr = 16000;
+    const totalSec = 10;
+    const pcm = new Float32Array(sr * totalSec);
+    // 3 段清晰人声，中间间隔 0.8s 静音
+    const ranges: Array<[number, number]> = [
+      [0.4, 2.6],
+      [3.4, 5.8],
+      [6.6, 9.2],
+    ];
+    for (const [s, e] of ranges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.12);
+      }
+    }
+
+    const segs = autoSegmentBySilence(pcm, sr, totalSec, { minSilenceSec: 0.45 });
+    expect(segs).toHaveLength(3);
+    expect(segs[0].startSec).toBeLessThanOrEqual(0.45);
+    expect(segs[0].endSec).toBeGreaterThanOrEqual(2.6);
+    expect(segs[1].startSec).toBeGreaterThanOrEqual(segs[0].endSec);
+    expect(segs[2].startSec).toBeGreaterThanOrEqual(segs[1].endSec);
+    expect(segs[2].endSec).toBeGreaterThanOrEqual(9.1);
   });
 });

@@ -15,10 +15,12 @@ import {
   Loader2,
   Play,
   Square,
-  AudioWaveform,
   Wand2,
   Merge,
+  Scissors,
+  Plus,
 } from 'lucide-react';
+import { AudioWaveformEditor } from './AudioWaveformEditor';
 import type { BookId, BookMeta, LessonData, SentenceItem } from '../types/lesson';
 import { findBookMeta } from '../config/curriculum';
 import {
@@ -29,7 +31,9 @@ import {
 } from '../utils/lessonImporter';
 import {
   alignSentencesWithWhisperWords,
+  autoSegmentBySilence,
   computeAutoSliceBoundaries,
+  decodeAndConcatAudioBlobs,
   decodeLessonAudioFile,
   extractFrameEnergies,
   groupWhisperChunksIntoSentences,
@@ -148,6 +152,9 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const [whisperProgress, setWhisperProgress] = useState<WhisperProgressInfo | null>(null);
   const [existingRealCount, setExistingRealCount] = useState(0);
   const [playingUid, setPlayingUid] = useState<string | null>(null);
+  const [selectedAudioUid, setSelectedAudioUid] = useState<string | null>(null);
+  const [silenceSensitivity, setSilenceSensitivity] = useState<'tight' | 'normal' | 'loose'>('normal');
+  const [isLoadingCloudWaveform, setIsLoadingCloudWaveform] = useState(false);
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
 
   // 模式 3：JSON 状态
@@ -246,6 +253,65 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookId, lessonId]);
+
+  const handleLoadCloudWaveform = async () => {
+    if (!editingLesson || editingLesson.sentences.length === 0) return;
+    const withAudio = editingLesson.sentences.filter((s) => Boolean(s.audioUrl));
+    if (withAudio.length === 0) return;
+
+    setError(null);
+    setIsLoadingCloudWaveform(true);
+    try {
+      const blobs = await Promise.all(
+        withAudio.map(async (s) => {
+          const res = await fetch(s.audioUrl!);
+          if (!res.ok) throw new Error(`拉取音频失败 (${res.status})`);
+          return await res.blob();
+        })
+      );
+      const { decoded: data, fullWavBlob, bounds } = await decodeAndConcatAudioBlobs(blobs);
+      const url = URL.createObjectURL(fullWavBlob);
+      setUploadedAudioBlob(fullWavBlob);
+      setAudioFileName(`${editingLesson.title || `Lesson-${editingLesson.id}`}-cloud.wav`);
+      setFullAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+      setDecoded(data);
+
+      const nextRows: EditableAudioRow[] = bounds.map((b, idx) => {
+        const seg = sliceSingleSegment(data, idx, b.startSec, b.endSec);
+        const orig = withAudio[idx];
+        return {
+          ...seg,
+          uid: `cloud-${idx}-${Date.now()}`,
+          en: orig?.en ?? '',
+          zh: orig?.zh && orig.zh !== '（未提供对应中文翻译）' ? orig.zh : '',
+          matchedOriginalEn: orig?.en,
+        };
+      });
+      replaceAudioRows(nextRows);
+      if (nextRows[0]) setSelectedAudioUid(nextRows[0].uid);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载云端音频波形失败');
+    } finally {
+      setIsLoadingCloudWaveform(false);
+    }
+  };
+
+  // 若进入音频精修且本地暂无缓存工程，但当前课程已有云端音频，自动拉取拼回完整波形供断句编辑
+  useEffect(() => {
+    if (
+      mode === 'audio' &&
+      !isRestoringProject &&
+      !decoded &&
+      !isLoadingCloudWaveform &&
+      editingLesson?.sentences.some((s) => Boolean(s.audioUrl))
+    ) {
+      void handleLoadCloudWaveform();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, isRestoringProject]);
 
   useEffect(() => {
     window.setTimeout(() => {
@@ -586,24 +652,140 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     });
   };
 
-  const handleAdjustAudioBoundary = (uid: string, field: 'startSec' | 'endSec', delta: number) => {
+  const handleUpdateBoundary = (uid: string, nextStart: number, nextEnd: number) => {
     if (!decoded) return;
     stopSegPreview();
+    const safeStart = Number(Math.max(0, Math.min(decoded.durationSec - 0.15, nextStart)).toFixed(2));
+    const safeEnd = Number(Math.max(safeStart + 0.15, Math.min(decoded.durationSec, nextEnd)).toFixed(2));
     setAudioRows((prev) =>
       prev.map((row, idx) => {
         if (row.uid !== uid) return row;
         URL.revokeObjectURL(row.url);
-        const nextStart =
-          field === 'startSec'
-            ? Math.max(0, Math.min(row.endSec - 0.15, row.startSec + delta))
-            : row.startSec;
-        const nextEnd =
-          field === 'endSec'
-            ? Math.min(decoded.durationSec, Math.max(row.startSec + 0.15, row.endSec + delta))
-            : row.endSec;
-        return { ...row, ...sliceSingleSegment(decoded, idx, nextStart, nextEnd) };
+        return { ...row, ...sliceSingleSegment(decoded, idx, safeStart, safeEnd) };
       })
     );
+  };
+
+  const handleAdjustAudioBoundary = (uid: string, field: 'startSec' | 'endSec', delta: number) => {
+    const target = audioRows.find((r) => r.uid === uid);
+    if (!target) return;
+    if (field === 'startSec') {
+      handleUpdateBoundary(uid, target.startSec + delta, target.endSec);
+    } else {
+      handleUpdateBoundary(uid, target.startSec, target.endSec + delta);
+    }
+  };
+
+  /** 纯静音谷自由自动断句（无需 Whisper 模型，按停顿自动切出干净句子） */
+  const handleAutoSegmentBySilence = () => {
+    if (!decoded) return;
+    setError(null);
+    stopSegPreview();
+    const minSilenceSec =
+      silenceSensitivity === 'tight' ? 0.34 : silenceSensitivity === 'loose' ? 0.78 : 0.48;
+    const bounds = autoSegmentBySilence(decoded.mono, decoded.sampleRate, decoded.durationSec, {
+      minSilenceSec,
+      minSegmentSec: 0.85,
+      maxSegmentSec: 18,
+    });
+    if (bounds.length === 0) {
+      setError('未能检测到有效语音断句，请尝试调整断句灵敏度或手动新增句子。');
+      return;
+    }
+
+    const oldRows = audioRows;
+    const next: EditableAudioRow[] = bounds.map((b, idx) => {
+      const seg = sliceSingleSegment(decoded, idx, b.startSec, b.endSec);
+      const inherited =
+        oldRows.length === bounds.length
+          ? oldRows[idx]
+          : idx < referenceSentences.length
+          ? referenceSentences[idx]
+          : undefined;
+      return {
+        ...seg,
+        uid: `auto-${idx}-${Date.now()}`,
+        en: inherited?.en ?? '',
+        zh: inherited?.zh ?? '',
+      };
+    });
+    replaceAudioRows(next);
+    if (next[0]) setSelectedAudioUid(next[0].uid);
+  };
+
+  /** 在指定时间点（如波形指针处）将覆盖该时间点的句子一分为二 */
+  const handleSplitAtTime = (timeSec: number) => {
+    if (!decoded) return;
+    const idx = audioRows.findIndex(
+      (r) => timeSec > r.startSec + 0.15 && timeSec < r.endSec - 0.15
+    );
+    if (idx < 0) return;
+    stopSegPreview();
+
+    const target = audioRows[idx];
+    const splitSec = Number(timeSec.toFixed(2));
+    URL.revokeObjectURL(target.url);
+
+    const words = target.en.trim().split(/\s+/).filter(Boolean);
+    let firstEn = target.en;
+    let secondEn = '';
+    if (words.length >= 2) {
+      const ratio = (splitSec - target.startSec) / Math.max(0.1, target.endSec - target.startSec);
+      const cutWordIdx = Math.max(1, Math.min(words.length - 1, Math.round(words.length * ratio)));
+      firstEn = words.slice(0, cutWordIdx).join(' ');
+      secondEn = words.slice(cutWordIdx).join(' ');
+    }
+
+    const seg1 = sliceSingleSegment(decoded, idx, target.startSec, splitSec);
+    const seg2 = sliceSingleSegment(decoded, idx + 1, splitSec, target.endSec);
+    const newUid2 = `split-${Date.now()}`;
+
+    const row1: EditableAudioRow = {
+      ...seg1,
+      uid: target.uid,
+      en: firstEn,
+      zh: target.zh,
+      matchedOriginalEn: target.matchedOriginalEn,
+    };
+    const row2: EditableAudioRow = {
+      ...seg2,
+      uid: newUid2,
+      en: secondEn,
+      zh: '',
+    };
+
+    setAudioRows((prev) => [...prev.slice(0, idx), row1, row2, ...prev.slice(idx + 1)]);
+    setSelectedAudioUid(newUid2);
+  };
+
+  /** 在指定时间点插入新句片段 */
+  const handleAddAtTime = (timeSec: number) => {
+    if (!decoded) return;
+    stopSegPreview();
+    const startSec = Number(Math.max(0, Math.min(decoded.durationSec - 0.3, timeSec)).toFixed(2));
+    const endSec = Number(Math.min(decoded.durationSec, startSec + 2.5).toFixed(2));
+    const seg = sliceSingleSegment(decoded, audioRows.length, startSec, endSec);
+    const uid = `add-${Date.now()}`;
+    const newRow: EditableAudioRow = { ...seg, uid, en: '', zh: '' };
+    setAudioRows((prev) => [...prev, newRow].sort((a, b) => a.startSec - b.startSec));
+    setSelectedAudioUid(uid);
+  };
+
+  /** 在第 idx 句下方插入一条新句 */
+  const handleInsertRowAfter = (idx: number) => {
+    if (!decoded) return;
+    const curr = audioRows[idx];
+    const nextRow = audioRows[idx + 1];
+    if (!curr) return;
+    stopSegPreview();
+    const startSec = Number(Math.min(decoded.durationSec - 0.25, curr.endSec).toFixed(2));
+    const defaultEnd = nextRow ? Math.max(startSec + 0.5, nextRow.startSec) : startSec + 2.5;
+    const endSec = Number(Math.min(decoded.durationSec, defaultEnd).toFixed(2));
+    const seg = sliceSingleSegment(decoded, idx + 1, startSec, endSec);
+    const uid = `ins-${Date.now()}`;
+    const row: EditableAudioRow = { ...seg, uid, en: '', zh: '' };
+    setAudioRows((prev) => [...prev.slice(0, idx + 1), row, ...prev.slice(idx + 1)]);
+    setSelectedAudioUid(uid);
   };
 
   const handlePlayAudioRow = (row: EditableAudioRow) => {
@@ -1273,6 +1455,46 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {decoded && !isRecognizing && (
+                    <div
+                      className="inline-flex items-center gap-1 p-1 rounded-xl border text-[11px]"
+                      style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                    >
+                      <select
+                        value={silenceSensitivity}
+                        onChange={(e) =>
+                          setSilenceSensitivity(e.target.value as 'tight' | 'normal' | 'loose')
+                        }
+                        className="px-1.5 py-0.5 rounded-lg bg-transparent outline-none text-[11px]"
+                        style={{ color: 'var(--text-secondary)' }}
+                        title="静音断句停顿灵敏度"
+                      >
+                        <option value="tight">停顿紧凑 (0.34s)</option>
+                        <option value="normal">停顿标准 (0.48s)</option>
+                        <option value="loose">停顿宽松 (0.78s)</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={handleAutoSegmentBySilence}
+                        className="px-2.5 py-1 rounded-lg font-semibold text-white bg-sky-500 hover:bg-sky-400 flex items-center gap-1 cursor-pointer"
+                        title="根据音频静音停顿自动切分句子，不依赖 AI 模型"
+                      >
+                        <Scissors className="w-3 h-3" />
+                        <span>自动断句</span>
+                      </button>
+                      {referenceSentences.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleOfflineSilenceSlice}
+                          className="px-2.5 py-1 rounded-lg font-semibold text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
+                          title={`按已有 ${referenceSentences.length} 句课文自动对齐切分`}
+                        >
+                          对齐已有课文 ({referenceSentences.length}句)
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {decoded && whisperChunks.length > 0 && !isRecognizing && (
                     <div
                       className="inline-flex p-0.5 rounded-xl border text-[11px]"
@@ -1362,7 +1584,20 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 </div>
               </div>
 
-              {isRecognizing ? (
+              {isLoadingCloudWaveform ? (
+                <div
+                  className="p-12 rounded-2xl border flex flex-col items-center justify-center gap-3 text-center"
+                  style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+                >
+                  <Loader2 className="w-8 h-8 text-sky-400 animate-spin" />
+                  <div className="text-sm font-bold text-sky-400">
+                    正在从云端拉取本课音频并合成完整波形图...
+                  </div>
+                  <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    加载完成后可直接拖动起止边界、断句并调整对应文本
+                  </div>
+                </div>
+              ) : isRecognizing ? (
                 <div
                   className="p-12 rounded-2xl border flex flex-col items-center justify-center gap-4 text-center"
                   style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
@@ -1396,59 +1631,75 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 </div>
               ) : decoded && audioRows.length > 0 ? (
                 <>
-                  {/* 整篇波形与原音试听 */}
-                  <div
-                    className="p-4 rounded-2xl border space-y-3"
-                    style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="flex items-center gap-2 font-semibold">
-                        <AudioWaveform className="w-4 h-4 text-sky-400" />
-                        已识别 {audioRows.length} 句 · 可合并相邻句、删旁白、人工精修文字与起止时间
-                      </span>
-                      {fullAudioUrl && (
-                        <audio controls src={fullAudioUrl} className="h-8 max-w-xs" />
-                      )}
-                    </div>
-                    <div className="relative h-12 flex items-center gap-[2px] px-1 rounded-xl bg-slate-900/40 overflow-hidden">
-                      {decoded.waveformPeaks.map((p, idx) => (
-                        <span
-                          key={idx}
-                          className="flex-1 rounded-full bg-sky-400/55"
-                          style={{ height: `${Math.round(p * 100)}%` }}
-                        />
-                      ))}
-                      {audioRows.map((r) => (
-                        <span
-                          key={r.uid}
-                          className="absolute top-0 bottom-0 w-[1.5px] bg-emerald-400/90 pointer-events-none"
-                          style={{ left: `${(r.startSec / decoded.durationSec) * 100}%` }}
-                        />
-                      ))}
-                    </div>
-                  </div>
+                  {/* 完整交互式波形图断句台 */}
+                  <AudioWaveformEditor
+                    decoded={decoded}
+                    fullAudioUrl={fullAudioUrl}
+                    rows={audioRows}
+                    selectedUid={selectedAudioUid ?? audioRows[0]?.uid ?? null}
+                    onSelectRow={(uid) => setSelectedAudioUid(uid)}
+                    onBoundaryChange={handleUpdateBoundary}
+                    onSplitAtTime={handleSplitAtTime}
+                    onAddAtTime={handleAddAtTime}
+                  />
 
                   {/* 逐句校准卡片 */}
                   <div className="space-y-2.5">
                     {audioRows.map((row, idx) => {
                       const isPlayingThis = playingUid === row.uid;
+                      const isSelected = selectedAudioUid === row.uid;
                       return (
                         <div
                           key={row.uid}
-                          className="p-3.5 rounded-2xl border space-y-2.5"
+                          onClick={() => setSelectedAudioUid(row.uid)}
+                          className={`p-3.5 rounded-2xl border space-y-2.5 transition ${
+                            isSelected ? 'ring-1 ring-sky-400/70' : ''
+                          }`}
                           style={{
                             backgroundColor: 'var(--bg-card)',
-                            borderColor: isPlayingThis ? 'var(--accent)' : 'var(--border-color)',
+                            borderColor:
+                              isPlayingThis || isSelected ? 'var(--accent)' : 'var(--border-color)',
                           }}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono-code font-bold text-sky-400">
                                 #{String(idx + 1).padStart(2, '0')}
                               </span>
-                              <span className="font-mono-code" style={{ color: 'var(--text-muted)' }}>
-                                {row.startSec.toFixed(2)}s → {row.endSec.toFixed(2)}s (
-                                {(row.endSec - row.startSec).toFixed(2)}s)
+                              <label className="inline-flex items-center gap-1 font-mono-code" style={{ color: 'var(--text-muted)' }}>
+                                <span>起</span>
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min={0}
+                                  max={Math.max(0, Number((row.endSec - 0.15).toFixed(2)))}
+                                  value={row.startSec}
+                                  onChange={(e) => {
+                                    const v = Number(e.target.value);
+                                    if (!Number.isNaN(v)) handleUpdateBoundary(row.uid, v, row.endSec);
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 rounded border text-[11px] font-mono-code outline-none"
+                                  style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+                                />
+                              </label>
+                              <label className="inline-flex items-center gap-1 font-mono-code" style={{ color: 'var(--text-muted)' }}>
+                                <span>终</span>
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min={Number((row.startSec + 0.15).toFixed(2))}
+                                  max={Number(decoded.durationSec.toFixed(2))}
+                                  value={row.endSec}
+                                  onChange={(e) => {
+                                    const v = Number(e.target.value);
+                                    if (!Number.isNaN(v)) handleUpdateBoundary(row.uid, row.startSec, v);
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 rounded border text-[11px] font-mono-code outline-none"
+                                  style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+                                />
+                              </label>
+                              <span className="font-mono-code text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                ({(row.endSec - row.startSec).toFixed(2)}s)
                               </span>
                               {row.matchedOriginalEn && row.matchedOriginalEn !== row.en && (
                                 <button
@@ -1473,7 +1724,10 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                               {idx > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() => handleMergeAudioRowUp(idx)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMergeAudioRowUp(idx);
+                                  }}
                                   className="px-2 py-1 rounded-lg border text-purple-400 flex items-center gap-1 cursor-pointer hover:bg-purple-500/10"
                                   style={{ borderColor: 'rgba(168,85,247,0.35)' }}
                                   title="把这句的文字和音频无缝合并到上一句"
@@ -1484,35 +1738,74 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => handleAdjustAudioBoundary(row.uid, 'startSec', -0.2)}
-                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
-                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSplitAtTime((row.startSec + row.endSec) / 2);
+                                }}
+                                disabled={row.endSec - row.startSec < 0.4}
+                                className="px-2 py-1 rounded-lg border text-amber-400 flex items-center gap-1 cursor-pointer hover:bg-amber-500/10 disabled:opacity-35"
+                                style={{ borderColor: 'rgba(245,158,11,0.35)' }}
+                                title="从中点将此句拆分为两句（也可在上方波形图拖动指针精准断开）"
                               >
-                                起-0.2
+                                <Scissors className="w-3 h-3" />
+                                <span>拆分</span>
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleAdjustAudioBoundary(row.uid, 'startSec', 0.2)}
-                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
-                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleInsertRowAfter(idx);
+                                }}
+                                className="px-2 py-1 rounded-lg border text-emerald-400 flex items-center gap-1 cursor-pointer hover:bg-emerald-500/10"
+                                style={{ borderColor: 'rgba(16,185,129,0.35)' }}
+                                title="在此句下方插入新句"
                               >
-                                起+0.2
+                                <Plus className="w-3 h-3" />
+                                <span>下插</span>
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleAdjustAudioBoundary(row.uid, 'endSec', -0.2)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleAdjustAudioBoundary(row.uid, 'startSec', -0.1);
+                                }}
                                 className="px-1.5 py-1 rounded-lg border cursor-pointer"
                                 style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
                               >
-                                终-0.2
+                                起-0.1
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleAdjustAudioBoundary(row.uid, 'endSec', 0.2)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleAdjustAudioBoundary(row.uid, 'startSec', 0.1);
+                                }}
                                 className="px-1.5 py-1 rounded-lg border cursor-pointer"
                                 style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
                               >
-                                终+0.2
+                                起+0.1
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleAdjustAudioBoundary(row.uid, 'endSec', -0.1);
+                                }}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                终-0.1
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleAdjustAudioBoundary(row.uid, 'endSec', 0.1);
+                                }}
+                                className="px-1.5 py-1 rounded-lg border cursor-pointer"
+                                style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+                              >
+                                终+0.1
                               </button>
                               <button
                                 type="button"

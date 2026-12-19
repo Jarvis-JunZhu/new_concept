@@ -169,6 +169,36 @@ export function computeAutoSliceBoundaries(
   return boundaries;
 }
 
+/** 从单声道 PCM 构建 DecodedLessonAudio（生成归一化波形峰图） */
+export function buildDecodedAudioFromPcm(
+  mono: Float32Array,
+  sampleRate: number
+): DecodedLessonAudio {
+  const length = mono.length;
+  const peakCount = 240;
+  const step = Math.max(1, Math.floor(length / peakCount));
+  const peaks: number[] = [];
+  let globalMax = 0.001;
+  for (let p = 0; p < peakCount; p++) {
+    let maxVal = 0;
+    const s = p * step;
+    const e = Math.min(length, s + step);
+    for (let i = s; i < e; i++) {
+      const v = Math.abs(mono[i]);
+      if (v > maxVal) maxVal = v;
+    }
+    peaks.push(maxVal);
+    if (maxVal > globalMax) globalMax = maxVal;
+  }
+
+  return {
+    mono,
+    sampleRate,
+    durationSec: length / sampleRate,
+    waveformPeaks: peaks.map((v) => Math.max(0.08, v / globalMax)),
+  };
+}
+
 /** 解码整篇音频文件/Blob 为单声道 PCM 并生成波形预览峰图 */
 export async function decodeLessonAudioFile(file: Blob): Promise<DecodedLessonAudio> {
   const Ctx =
@@ -193,29 +223,77 @@ export async function decodeLessonAudioFile(file: Blob): Promise<DecodedLessonAu
       }
     }
 
-    // 生成 120 根归一化波形柱供 UI 预览
-    const peakCount = 120;
-    const step = Math.max(1, Math.floor(length / peakCount));
-    const peaks: number[] = [];
-    let globalMax = 0.001;
-    for (let p = 0; p < peakCount; p++) {
-      let maxVal = 0;
-      const s = p * step;
-      const e = Math.min(length, s + step);
-      for (let i = s; i < e; i++) {
-        const v = Math.abs(mono[i]);
-        if (v > maxVal) maxVal = v;
+    return buildDecodedAudioFromPcm(mono, audioBuffer.sampleRate);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+/** 将多段云端单句音频 Blob 解码拼接为完整波形工程，并返回每句对应的起止时间 */
+export async function decodeAndConcatAudioBlobs(
+  blobs: Blob[]
+): Promise<{
+  decoded: DecodedLessonAudio;
+  fullWavBlob: Blob;
+  bounds: Array<{ startSec: number; endSec: number }>;
+}> {
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) {
+    throw new Error('当前浏览器不支持 Web Audio API 解码音频');
+  }
+
+  const ctx = new Ctx();
+  try {
+    let targetSampleRate = 22050;
+    const decodedChunks: Float32Array[] = [];
+
+    for (let idx = 0; idx < blobs.length; idx++) {
+      const arr = await blobs[idx].arrayBuffer();
+      const ab = await ctx.decodeAudioData(arr.slice(0));
+      if (idx === 0) targetSampleRate = ab.sampleRate;
+
+      const mono = new Float32Array(ab.length);
+      for (let ch = 0; ch < ab.numberOfChannels; ch++) {
+        const chData = ab.getChannelData(ch);
+        for (let i = 0; i < ab.length; i++) {
+          mono[i] += chData[i] / ab.numberOfChannels;
+        }
       }
-      peaks.push(maxVal);
-      if (maxVal > globalMax) globalMax = maxVal;
+
+      if (ab.sampleRate === targetSampleRate) {
+        decodedChunks.push(mono);
+      } else {
+        const targetLen = Math.max(1, Math.round((mono.length * targetSampleRate) / ab.sampleRate));
+        const resampled = new Float32Array(targetLen);
+        const ratio = ab.sampleRate / targetSampleRate;
+        for (let i = 0; i < targetLen; i++) {
+          const src = i * ratio;
+          const lo = Math.floor(src);
+          const hi = Math.min(mono.length - 1, lo + 1);
+          const frac = src - lo;
+          resampled[i] = mono[lo] * (1 - frac) + mono[hi] * frac;
+        }
+        decodedChunks.push(resampled);
+      }
     }
 
-    return {
-      mono,
-      sampleRate: audioBuffer.sampleRate,
-      durationSec: audioBuffer.duration,
-      waveformPeaks: peaks.map((v) => Math.max(0.08, v / globalMax)),
-    };
+    const totalLen = decodedChunks.reduce((acc, c) => acc + c.length, 0);
+    const mergedMono = new Float32Array(totalLen);
+    const bounds: Array<{ startSec: number; endSec: number }> = [];
+    let offset = 0;
+    for (const chunk of decodedChunks) {
+      mergedMono.set(chunk, offset);
+      const startSec = Number((offset / targetSampleRate).toFixed(2));
+      const endSec = Number(((offset + chunk.length) / targetSampleRate).toFixed(2));
+      bounds.push({ startSec, endSec });
+      offset += chunk.length;
+    }
+
+    const decoded = buildDecodedAudioFromPcm(mergedMono, targetSampleRate);
+    const fullWavBlob = encodePcmToWav(mergedMono, targetSampleRate);
+    return { decoded, fullWavBlob, bounds };
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -558,4 +636,126 @@ export function alignSentencesWithWhisperWords(
   }
 
   return finalBounds;
+}
+
+/**
+ * 纯静音谷自由自动断句（无需预先提供课文或下载 AI 模型）：
+ * 根据 20ms RMS 能量自适应底噪，按静音停顿长度自动切分句子起止时间
+ */
+export function autoSegmentBySilence(
+  mono: Float32Array,
+  sampleRate: number,
+  totalDurationSec: number,
+  options?: {
+    minSilenceSec?: number;
+    minSegmentSec?: number;
+    maxSegmentSec?: number;
+  }
+): Array<{ startSec: number; endSec: number }> {
+  if (mono.length === 0 || totalDurationSec <= 0.2) return [];
+
+  const frameSec = 0.02;
+  const energies = extractFrameEnergies(mono, sampleRate, frameSec);
+  const frameCount = energies.length;
+  if (frameCount === 0) return [];
+
+  const minSilenceSec = options?.minSilenceSec ?? 0.48;
+  const minSegmentSec = options?.minSegmentSec ?? 0.85;
+  const maxSegmentSec = options?.maxSegmentSec ?? 18;
+
+  const sorted = Array.from(energies).sort((a, b) => a - b);
+  const noiseFloor = sorted[Math.floor(sorted.length * 0.15)] ?? 0;
+  const speechLevel = sorted[Math.floor(sorted.length * 0.85)] ?? 0.05;
+  const silenceThresh = Math.min(
+    Math.max(speechLevel * 0.25, 0.004),
+    Math.max(noiseFloor * 2.2, speechLevel * 0.09, 0.004)
+  );
+
+  let firstSpeech = 0;
+  while (firstSpeech < frameCount - 1 && energies[firstSpeech] <= silenceThresh) {
+    firstSpeech++;
+  }
+  let lastSpeech = frameCount - 1;
+  while (lastSpeech > firstSpeech && energies[lastSpeech] <= silenceThresh) {
+    lastSpeech--;
+  }
+
+  const effectiveStart = Math.max(0, (firstSpeech - 3) * frameSec);
+  const effectiveEnd = Math.min(totalDurationSec, (lastSpeech + 4) * frameSec);
+  if (effectiveEnd - effectiveStart <= minSegmentSec) {
+    return [
+      {
+        startSec: Number(effectiveStart.toFixed(2)),
+        endSec: Number(effectiveEnd.toFixed(2)),
+      },
+    ];
+  }
+
+  interface SilenceGap {
+    midSec: number;
+    durationSec: number;
+  }
+  const gaps: SilenceGap[] = [];
+  let inSil = false;
+  let silStart = firstSpeech;
+  for (let f = firstSpeech + 1; f <= lastSpeech; f++) {
+    const quiet = energies[f] <= silenceThresh;
+    if (quiet && !inSil) {
+      inSil = true;
+      silStart = f;
+    } else if (!quiet && inSil) {
+      inSil = false;
+      const dur = (f - silStart) * frameSec;
+      if (dur >= minSilenceSec * 0.55) {
+        const mid = ((silStart + f) / 2) * frameSec;
+        gaps.push({ midSec: mid, durationSec: dur });
+      }
+    }
+  }
+
+  const cutPoints: number[] = [effectiveStart];
+  let cursor = effectiveStart;
+
+  while (effectiveEnd - cursor > maxSegmentSec || gaps.some((g) => g.midSec >= cursor + minSegmentSec && g.midSec <= effectiveEnd - minSegmentSec && g.durationSec >= minSilenceSec)) {
+    const normalCuts = gaps.filter(
+      (g) =>
+        g.midSec >= cursor + minSegmentSec &&
+        g.midSec <= Math.min(effectiveEnd - minSegmentSec, cursor + maxSegmentSec) &&
+        g.durationSec >= minSilenceSec
+    );
+
+    if (normalCuts.length > 0) {
+      const nextCut = normalCuts[0].midSec;
+      cutPoints.push(nextCut);
+      cursor = nextCut;
+      continue;
+    }
+
+    // 超长段兜底：在 [cursor + minSegmentSec, cursor + maxSegmentSec] 内找最长短停顿
+    if (effectiveEnd - cursor > maxSegmentSec) {
+      const fallbackPool = gaps
+        .filter((g) => g.midSec >= cursor + 3 && g.midSec <= cursor + maxSegmentSec)
+        .sort((a, b) => b.durationSec - a.durationSec);
+      const nextCut =
+        fallbackPool.length > 0
+          ? fallbackPool[0].midSec
+          : Math.min(effectiveEnd - minSegmentSec, cursor + maxSegmentSec * 0.8);
+      if (nextCut <= cursor + 0.5) break;
+      cutPoints.push(nextCut);
+      cursor = nextCut;
+    } else {
+      break;
+    }
+  }
+  cutPoints.push(effectiveEnd);
+
+  const segments: Array<{ startSec: number; endSec: number }> = [];
+  for (let i = 0; i < cutPoints.length - 1; i++) {
+    const s = Number(cutPoints[i].toFixed(2));
+    const e = Number(cutPoints[i + 1].toFixed(2));
+    if (e - s >= 0.2) {
+      segments.push({ startSec: s, endSec: e });
+    }
+  }
+  return segments;
 }
