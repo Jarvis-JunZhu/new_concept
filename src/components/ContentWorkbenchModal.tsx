@@ -1626,31 +1626,30 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   {decoded && !isRecognizing && (
                     <div
-                      className="inline-flex items-center gap-1 p-1 rounded-xl border text-[11px]"
+                      className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl border text-[11px]"
                       style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
                     >
-                      <select
-                        value={silenceSensitivity}
-                        onChange={(e) =>
-                          setSilenceSensitivity(e.target.value as 'tight' | 'normal' | 'loose')
-                        }
-                        className="px-1.5 py-0.5 rounded-lg bg-transparent outline-none text-[11px]"
-                        style={{ color: 'var(--text-secondary)' }}
-                        title="静音断句停顿灵敏度"
-                      >
-                        <option value="tight">停顿紧凑 (0.30s)</option>
-                        <option value="normal">停顿标准 (0.45s)</option>
-                        <option value="loose">停顿宽松 (0.72s)</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={handleAutoSegmentBySilence}
-                        className="px-2.5 py-1 rounded-lg font-semibold text-white bg-sky-500 hover:bg-sky-400 flex items-center gap-1 cursor-pointer"
-                        title="基于双阈值 VAD 重新自动断句，起终点均落在无波静音区"
-                      >
-                        <Scissors className="w-3 h-3" />
-                        <span>自动断句</span>
-                      </button>
+                      {referenceSentences.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={handleOfflineSilenceSlice}
+                          className="px-2.5 py-1 rounded-lg font-semibold text-white bg-sky-500 hover:bg-sky-400 flex items-center gap-1 cursor-pointer"
+                          title="严格按已有课文/LRC 句数切分音频，结合全局 DP 自动消除语速漂移与结尾提示音"
+                        >
+                          <Scissors className="w-3 h-3" />
+                          <span>按课文智能断句 ({referenceSentences.length}句)</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleAutoSegmentBySilence}
+                          className="px-2.5 py-1 rounded-lg font-semibold text-white bg-sky-500 hover:bg-sky-400 flex items-center gap-1 cursor-pointer"
+                          title="根据静音停顿自由切分音频"
+                        >
+                          <Scissors className="w-3 h-3" />
+                          <span>自动断句</span>
+                        </button>
+                      )}
                       {audioRows.length > 0 && (
                         <button
                           type="button"
@@ -1663,14 +1662,30 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                         </button>
                       )}
                       {referenceSentences.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={handleOfflineSilenceSlice}
-                          className="px-2.5 py-1 rounded-lg font-semibold text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
-                          title="以 LRC / 原时间戳为锚点指导音频切分，并在邻近无波静音区微调起止点"
-                        >
-                          按 LRC 对齐 ({referenceSentences.length}句)
-                        </button>
+                        <>
+                          <select
+                            value={silenceSensitivity}
+                            onChange={(e) =>
+                              setSilenceSensitivity(e.target.value as 'tight' | 'normal' | 'loose')
+                            }
+                            className="px-1 py-0.5 rounded-lg bg-transparent outline-none text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="纯自由静音切分停顿灵敏度"
+                          >
+                            <option value="tight">紧凑 0.30s</option>
+                            <option value="normal">标准 0.45s</option>
+                            <option value="loose">宽松 0.72s</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={handleAutoSegmentBySilence}
+                            className="px-2 py-1 rounded-lg font-medium hover:bg-slate-500/15 cursor-pointer"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="忽略已有课文句数，纯按音频静音停顿自由切分"
+                          >
+                            自由切分
+                          </button>
+                        </>
                       )}
                     </div>
                   )}
