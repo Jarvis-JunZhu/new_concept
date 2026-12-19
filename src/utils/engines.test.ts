@@ -604,4 +604,45 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(refined[1].endSec).toBeGreaterThanOrEqual(20.0);
     expect(refined[1].endSec).toBeLessThanOrEqual(20.4);
   });
+
+  it('当英音 MP3 相比美音 LRC 存在累计 +5s 语速漂移且末尾有片尾提示音时，DP 应精准对齐全部句子', () => {
+    const sr = 16000;
+    const totalSec = 32;
+    const pcm = new Float32Array(sr * totalSec);
+    // 6 句英音 MP3 真实波形（比 LRC 慢 ~20%）+ 末尾 27~28s 有一声“叮”
+    const realRanges: Array<[number, number]> = [
+      [1.2, 2.4],
+      [3.5, 4.8],
+      [6.2, 9.6],
+      [11.4, 14.2],
+      [16.2, 19.6],
+      [21.5, 23.4],
+      [26.8, 27.3], // 末尾孤立“叮”
+    ];
+    for (const [s, e] of realRanges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.12);
+      }
+    }
+
+    // 美音 LRC 时间戳（语速更快，最后一句比真实英音早了近 4 秒）
+    const lrcAnchors = [
+      { startSec: 0.8, endSec: 2.9 },
+      { startSec: 2.9, endSec: 5.5 },
+      { startSec: 5.5, endSec: 9.8 },
+      { startSec: 9.8, endSec: 13.5 },
+      { startSec: 13.5, endSec: 17.5 },
+      { startSec: 17.5, endSec: 32.0 },
+    ];
+
+    const aligned = snapSegmentsToSilence(pcm, sr, totalSec, lrcAnchors);
+    expect(aligned).toHaveLength(6);
+    // 验证第 5、6 句克服了 3~4s 累计漂移，精准落在实际英音波形无波边界上，且不含末尾“叮”
+    expect(aligned[4].startSec).toBeLessThanOrEqual(16.2);
+    expect(aligned[4].endSec).toBeGreaterThanOrEqual(19.6);
+    expect(aligned[5].startSec).toBeGreaterThanOrEqual(20.5);
+    expect(aligned[5].startSec).toBeLessThanOrEqual(21.5);
+    expect(aligned[5].endSec).toBeGreaterThanOrEqual(23.4);
+    expect(aligned[5].endSec).toBeLessThanOrEqual(24.0);
+  });
 });
