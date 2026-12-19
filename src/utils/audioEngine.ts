@@ -354,13 +354,20 @@ export function buildUpcomingOrder(allTexts: string[], currentIndex: number): st
 
 let currentAudio: HTMLAudioElement | null = null;
 let playbackToken = 0;
+let clipRafId = 0;
 
 export function stopAudio(): void {
   playbackToken += 1;
+  if (clipRafId) {
+    window.cancelAnimationFrame(clipRafId);
+    clipRafId = 0;
+  }
   if (currentAudio) {
     currentAudio.onplay = null;
     currentAudio.onended = null;
     currentAudio.onerror = null;
+    currentAudio.ontimeupdate = null;
+    currentAudio.onloadedmetadata = null;
     currentAudio.pause();
     currentAudio.currentTime = 0;
     currentAudio = null;
@@ -373,6 +380,9 @@ export function stopAudio(): void {
 export interface PlayOptions {
   text: string;
   audioUrl?: string;
+  /** 若 audioUrl 为整篇原版 MP3，按 [startSec, endSec] 区间无损播放 */
+  startSec?: number;
+  endSec?: number;
   voiceId?: KokoroVoiceId;
   accent?: AccentType;
   rate?: number;
@@ -391,26 +401,85 @@ function playAudioUrl(
   token: number,
   onStart?: () => void,
   onEnd?: () => void,
-  onFallback?: () => void
+  onFallback?: () => void,
+  clipStartSec?: number,
+  clipEndSec?: number
 ): void {
   if (token !== playbackToken) return;
   const audio = new Audio(url);
   audio.playbackRate = rate;
   currentAudio = audio;
+
+  const hasRange =
+    typeof clipStartSec === 'number' &&
+    typeof clipEndSec === 'number' &&
+    clipEndSec > clipStartSec;
+
+  let finished = false;
+  const finishOnce = () => {
+    if (finished || token !== playbackToken) return;
+    finished = true;
+    if (clipRafId) {
+      window.cancelAnimationFrame(clipRafId);
+      clipRafId = 0;
+    }
+    audio.pause();
+    onEnd?.();
+  };
+
+  const watchClipEnd = () => {
+    if (!hasRange || finished || token !== playbackToken) return;
+    if (audio.currentTime >= clipEndSec! - 0.015) {
+      finishOnce();
+      return;
+    }
+    clipRafId = window.requestAnimationFrame(watchClipEnd);
+  };
+
   audio.onplay = () => {
-    if (token === playbackToken) onStart?.();
+    if (token !== playbackToken) return;
+    onStart?.();
+    if (hasRange) {
+      clipRafId = window.requestAnimationFrame(watchClipEnd);
+    }
+  };
+  audio.ontimeupdate = () => {
+    if (hasRange && audio.currentTime >= clipEndSec! - 0.015) {
+      finishOnce();
+    }
   };
   audio.onended = () => {
-    if (token === playbackToken) onEnd?.();
+    finishOnce();
   };
   audio.onerror = () => {
     if (token !== playbackToken) return;
     onFallback?.();
   };
-  audio.play().catch(() => {
+
+  const startPlayback = () => {
     if (token !== playbackToken) return;
-    onFallback?.();
-  });
+    if (hasRange && clipStartSec! > 0) {
+      try {
+        audio.currentTime = clipStartSec!;
+      } catch {
+        // 忽略尚未就绪的 seek 异常
+      }
+    }
+    audio.play().catch(() => {
+      if (token !== playbackToken) return;
+      onFallback?.();
+    });
+  };
+
+  if (hasRange && audio.readyState < 1) {
+    audio.onloadedmetadata = () => {
+      audio.onloadedmetadata = null;
+      startPlayback();
+    };
+    audio.load();
+  } else {
+    startPlayback();
+  }
 }
 
 /**
@@ -424,6 +493,8 @@ export function playSentence(options: PlayOptions): void {
   const {
     text,
     audioUrl,
+    startSec,
+    endSec,
     voiceId = 'bf_emma',
     accent = 'en-GB',
     rate = 1.0,
@@ -451,7 +522,9 @@ export function playSentence(options: PlayOptions): void {
       onEnd,
       onError,
       onCacheHit,
-      onSynthesizing
+      onSynthesizing,
+      startSec,
+      endSec
     );
     return;
   }
@@ -483,7 +556,9 @@ async function playCloudAudioWithCache(
   onEnd?: () => void,
   onError?: () => void,
   onCacheHit?: (hit: boolean) => void,
-  onSynthesizing?: (synthesizing: boolean) => void
+  onSynthesizing?: (synthesizing: boolean) => void,
+  startSec?: number,
+  endSec?: number
 ): Promise<void> {
   const triggerUpcoming = () => {
     if (upcomingTexts && upcomingTexts.length > 0) {
@@ -515,7 +590,7 @@ async function playCloudAudioWithCache(
       onCacheHit?.(true);
       onSynthesizing?.(false);
       triggerUpcoming();
-      playAudioUrl(cachedUrl, rate, token, onStart, onEnd, fallback);
+      playAudioUrl(cachedUrl, rate, token, onStart, onEnd, fallback, startSec, endSec);
       return;
     }
 
@@ -524,7 +599,7 @@ async function playCloudAudioWithCache(
     if (token !== playbackToken) return;
 
     triggerUpcoming();
-    playAudioUrl(localUrl, rate, token, onStart, onEnd, fallback);
+    playAudioUrl(localUrl, rate, token, onStart, onEnd, fallback, startSec, endSec);
   } catch {
     if (token !== playbackToken) return;
     fallback();

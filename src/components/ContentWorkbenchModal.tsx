@@ -158,6 +158,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const [selectedAudioUid, setSelectedAudioUid] = useState<string | null>(null);
   const [silenceSensitivity, setSilenceSensitivity] = useState<'tight' | 'normal' | 'loose'>('normal');
   const [isLoadingCloudWaveform, setIsLoadingCloudWaveform] = useState(false);
+  const [cloudMasterAudioUrl, setCloudMasterAudioUrl] = useState<string | null>(null);
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
 
   // 模式 3：JSON 状态
@@ -265,6 +266,49 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     setError(null);
     setIsLoadingCloudWaveform(true);
     try {
+      const uniqueUrls = Array.from(new Set(withAudio.map((s) => s.audioUrl!)));
+      const hasFullRange =
+        uniqueUrls.length === 1 &&
+        withAudio.every(
+          (s) => typeof s.startSec === 'number' && typeof s.endSec === 'number'
+        );
+
+      if (hasFullRange) {
+        // 原版整篇 MP3 模式：直接拉取 1 个未修改的原版音频文件
+        const res = await fetch(uniqueUrls[0]);
+        if (!res.ok) throw new Error(`拉取原版音频失败 (${res.status})`);
+        const blob = await res.blob();
+        const data = await decodeLessonAudioFile(blob);
+        const url = URL.createObjectURL(blob);
+        setUploadedAudioBlob(blob);
+        setCloudMasterAudioUrl(uniqueUrls[0]);
+        setAudioFileName(`${editingLesson.title || `Lesson-${editingLesson.id}`}.mp3`);
+        setFullAudioUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+        setDecoded(data);
+
+        const nextRows: EditableAudioRow[] = withAudio.map((orig, idx) => {
+          const sSec = orig.startSec ?? 0;
+          const eSec = orig.endSec ?? data.durationSec;
+          const seg = sliceSingleSegment(data, idx, sSec, eSec);
+          return {
+            ...seg,
+            uid: `cloud-${idx}-${Date.now()}`,
+            en: orig.en ?? '',
+            zh: orig.zh && orig.zh !== '（未提供对应中文翻译）' ? orig.zh : '',
+            matchedOriginalEn: orig.en,
+            anchorStartSec: sSec,
+            anchorEndSec: eSec,
+          };
+        });
+        replaceAudioRows(nextRows);
+        if (nextRows[0]) setSelectedAudioUid(nextRows[0].uid);
+        return;
+      }
+
+      // 兼容旧切片模式
       const blobs = await Promise.all(
         withAudio.map(async (s) => {
           const res = await fetch(s.audioUrl!);
@@ -275,6 +319,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       const { decoded: data, fullWavBlob, bounds } = await decodeAndConcatAudioBlobs(blobs);
       const url = URL.createObjectURL(fullWavBlob);
       setUploadedAudioBlob(fullWavBlob);
+      setCloudMasterAudioUrl(null);
       setAudioFileName(`${editingLesson.title || `Lesson-${editingLesson.id}`}-cloud.wav`);
       setFullAudioUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
@@ -577,6 +622,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     setError(null);
     setRestoredFromSaved(false);
     setUploadedAudioBlob(file);
+    setCloudMasterAudioUrl(null);
     setAudioFileName(file.name);
     if (!title.trim()) {
       setTitle(file.name.replace(/\.[^.]+$/, ''));
@@ -949,22 +995,45 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
         currentBookMeta.stages.find((s) => lessonId >= s.range[0] && lessonId <= s.range[1]) ??
         currentBookMeta.stages[0];
 
+      // 云端模式：直接原封不动上传整篇原版音频（不切片、不重编码），各句共享 audioUrl + startSec/endSec
+      let masterAudioUrl: string | undefined = cloudMasterAudioUrl ?? undefined;
+      if (cloudAdminKey && uploadedAudioBlob && !masterAudioUrl) {
+        masterAudioUrl = await adminUploadAudioSlice(
+          cloudAdminKey,
+          uploadedAudioBlob,
+          bookId,
+          lessonId,
+          0
+        );
+        setCloudMasterAudioUrl(masterAudioUrl);
+      }
+
       const sentences: SentenceItem[] = [];
       for (let i = 0; i < validRows.length; i++) {
         const r = validRows[i];
         const en = r.en.trim();
-        await setRealAudioBlob(en, r.blob);
-        let audioUrl: string | undefined;
-        if (cloudAdminKey) {
-          audioUrl = await adminUploadAudioSlice(cloudAdminKey, r.blob, bookId, lessonId, i + 1);
-          await setRealAudioBlob(en, r.blob, audioUrl);
+        if (masterAudioUrl) {
+          if (uploadedAudioBlob && i === 0) {
+            await setRealAudioBlob(en, uploadedAudioBlob, masterAudioUrl);
+          }
+          sentences.push({
+            id: `${bookId}-l${lessonId}-s${i + 1}`,
+            en,
+            zh: r.zh.trim() || '（未提供对应中文翻译）',
+            audioUrl: masterAudioUrl,
+            startSec: Number(r.startSec.toFixed(2)),
+            endSec: Number(r.endSec.toFixed(2)),
+          });
+        } else {
+          await setRealAudioBlob(en, r.blob);
+          sentences.push({
+            id: `${bookId}-l${lessonId}-s${i + 1}`,
+            en,
+            zh: r.zh.trim() || '（未提供对应中文翻译）',
+            startSec: Number(r.startSec.toFixed(2)),
+            endSec: Number(r.endSec.toFixed(2)),
+          });
         }
-        sentences.push({
-          id: `${bookId}-l${lessonId}-s${i + 1}`,
-          en,
-          zh: r.zh.trim() || '（未提供对应中文翻译）',
-          ...(audioUrl ? { audioUrl } : {}),
-        });
       }
 
       // 同步持久化完整音频识别工程，方便下次打开继续调整边界/合并/文案

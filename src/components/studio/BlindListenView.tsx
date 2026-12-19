@@ -143,6 +143,8 @@ export const BlindListenView: React.FC<BlindListenViewProps> = ({
       playSentence({
         text: s.en,
         audioUrl: s.audioUrl,
+        startSec: s.startSec,
+        endSec: s.endSec,
         voiceId,
         accent,
         rate: rateOverride ?? speechRate,

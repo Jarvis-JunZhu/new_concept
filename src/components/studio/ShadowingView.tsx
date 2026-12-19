@@ -320,6 +320,8 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
     playSentence({
       text: s.en,
       audioUrl: s.audioUrl,
+      startSec: s.startSec,
+      endSec: s.endSec,
       voiceId,
       accent,
       rate: speechRate,

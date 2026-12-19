@@ -281,6 +281,8 @@ export const SmartDictationView: React.FC<SmartDictationViewProps> = ({
     playSentence({
       text: current.en,
       audioUrl: current.audioUrl,
+      startSec: current.startSec,
+      endSec: current.endSec,
       voiceId,
       accent,
       rate: speechRate,

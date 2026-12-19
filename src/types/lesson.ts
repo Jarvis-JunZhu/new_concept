@@ -62,8 +62,11 @@ export interface SentenceItem {
   zh: string;
   /** 盲听挖空提示词索引（可选，用于关键词听写模式，整句模式则全盲） */
   keyWords?: string[];
-  /** 预留真实音频切片 URL */
+  /** 预留真实音频切片 URL 或整篇原版 MP3 URL */
   audioUrl?: string;
+  /** 当 audioUrl 指向整篇原版 MP3 时，本句的起止时间（秒） */
+  startSec?: number;
+  endSec?: number;
 }
 
 export interface GrammarClozeItem {

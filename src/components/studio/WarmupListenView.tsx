@@ -111,7 +111,38 @@ export const WarmupListenView: React.FC<WarmupListenViewProps> = ({
 
       if (cancelled || !isMountedRef.current) return;
 
-      // 3. 取出全篇单句 Blob，裁剪首尾冗余静音并按设定句间停顿（默认 0.75s）拼合为自然连贯音频
+      // 3. 若整课共享同一个原版完整 MP3（含 startSec/endSec），直接使用原版 MP3 零重编码直连播放！
+      const uniqueCloudUrls = Array.from(
+        new Set(sentences.map((s) => s.audioUrl).filter((u): u is string => Boolean(u)))
+      );
+      const isSingleOriginalMp3 =
+        uniqueCloudUrls.length === 1 &&
+        sentences.every(
+          (s) =>
+            s.audioUrl === uniqueCloudUrls[0] &&
+            typeof s.startSec === 'number' &&
+            typeof s.endSec === 'number'
+        );
+
+      if (isSingleOriginalMp3) {
+        const masterBlob = await getSentenceBlob(sentences[0]);
+        if (cancelled || !isMountedRef.current || !masterBlob) return;
+        const objectUrl = URL.createObjectURL(masterBlob);
+        const startTimes = sentences.map((s) => s.startSec ?? 0);
+        const lastEnd = Math.max(...sentences.map((s) => s.endSec ?? 0), 1);
+        setCachedFlags(sentences.map(() => true));
+        setMergedStream((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return {
+            url: objectUrl,
+            durationSec: lastEnd,
+            startTimes,
+          };
+        });
+        return;
+      }
+
+      // 旧切片兼容：取出全篇单句 Blob，裁剪首尾冗余静音并拼合
       const allBlobs = await Promise.all(sentences.map(getSentenceBlob));
       const validBlobs = allBlobs.filter((b): b is Blob => Boolean(b));
       if (cancelled || !isMountedRef.current || validBlobs.length === 0) return;
