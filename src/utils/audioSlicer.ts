@@ -774,12 +774,12 @@ export function refineBoundsWithLrcAnchors(
   const prePadSec = options?.prePadSec ?? 0.08;
   const postPadSec = options?.postPadSec ?? 0.14;
 
-  // 1. 提取所有原始语音岛（允许句内极短 0.16s 停顿自动连成一个自然短语岛）
+  // 1. 提取所有原始语音岛（允许句内 0.24s 以内自然换气自动连成完整语音岛）
   const rawIslands: Array<{ startSec: number; endSec: number }> = [];
   let inSpeech = false;
   let startF = 0;
   let quietCount = 0;
-  const releaseFrames = Math.max(4, Math.round(0.16 / frameSec));
+  const releaseFrames = Math.max(5, Math.round(0.24 / frameSec));
 
   for (let f = 0; f < frameCount; f++) {
     const e = energies[f];
@@ -820,6 +820,17 @@ export function refineBoundsWithLrcAnchors(
     }
   }
 
+  // 提前剔除音频末尾孤立的短促提示音（如新概念结尾常见的“叮”声：时长 <= 1.1s 且与前句间隔 >= 0.85s）
+  while (rawIslands.length > N) {
+    const last = rawIslands[rawIslands.length - 1];
+    const prev = rawIslands[rawIslands.length - 2];
+    if (last.endSec - last.startSec <= 1.1 && last.startSec - prev.endSec >= 0.85) {
+      rawIslands.pop();
+    } else {
+      break;
+    }
+  }
+
   // 若音频语音岛数量少于 N（说明存在多句连读未断开），先把过长的岛拆开直到数量 >= N
   const islands = rawIslands.map((x) => ({ ...x }));
   while (islands.length > 0 && islands.length < N) {
@@ -852,48 +863,38 @@ export function refineBoundsWithLrcAnchors(
 
   const M = islands.length;
   if (M < N) {
-    // 极端情况退回基础对齐
     return anchors.map((a) => ({ startSec: a.startSec, endSec: a.endSec }));
   }
 
-  // 2. 估算每句 LRC 的预期人声时长与句间间隔
+  // 2. 按全部有效正文语音岛（已剔除片尾“叮”）计算真实语速伸缩比 tempoScale
   const lrcSpans = anchors.map((a, i) => {
     if (i < N - 1) return Math.max(0.4, anchors[i + 1].startSec - a.startSec);
-    return Math.max(0.8, Math.min(6, a.endSec - a.startSec));
+    return Math.max(0.8, Math.min(5, a.endSec - a.startSec));
   });
   const totalLrcSpan = lrcSpans.reduce((acc, v) => acc + v, 0) || 1;
-  // 估算整体语速伸缩比（排除片尾过长静音/提示音，粗略用前 M-1 或整体覆盖估算）
-  const effectiveAudioEnd =
-    M > N ? islands[Math.min(M - 1, N + Math.min(3, M - N - 1))].endSec : islands[M - 1].endSec;
-  const rawScale = (effectiveAudioEnd - islands[0].startSec) / totalLrcSpan;
-  const tempoScale = Math.max(0.75, Math.min(1.45, rawScale));
+  const fullAudioSpan = Math.max(0.5, islands[M - 1].endSec - islands[0].startSec);
+  const tempoScale = Math.max(0.65, Math.min(1.8, fullAudioSpan / totalLrcSpan));
 
   const lrcStart0 = anchors[0].startSec;
   const audioStart0 = islands[0].startSec;
 
-  // 3. 动态规划：dp[i][j] = 前 i 句对齐到前 j 个语音岛（islands[0..j-1]）的最小总代价
-  //    允许每句吃掉 k ∈ [1, maxK] 个连续语音岛（应对句内停顿），且允许跳过开头的单个杂音岛
+  // 3. 动态规划：dp[i][j] = 前 i 句对齐到前 j 个语音岛（强制铺满全部 M 个有效正文岛，绝不丢弃后半篇！）
   const INF = 1e12;
   const dp: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(INF));
   const parent: Array<Array<{ prevJ: number; startIsland: number; endIsland: number } | null>> =
     Array.from({ length: N + 1 }, () => Array(M + 1).fill(null));
 
   dp[0][0] = 0;
-  // 允许跳过开头最多 1 个极短杂音岛（如片头“叮”）
-  if (M > N && islands[0].endSec - islands[0].startSec < 0.7) {
-    dp[0][1] = 0.8;
-  }
 
-  const maxMerge = Math.min(4, Math.max(2, M - N + 1));
+  const maxMerge = Math.min(5, Math.max(2, M - N + 1));
 
   for (let i = 1; i <= N; i++) {
     const lrcIdx = i - 1;
     const expectedSpan = lrcSpans[lrcIdx] * tempoScale;
-    const expectedSpeechDur = Math.max(0.45, expectedSpan * 0.65);
+    const expectedSpeechDur = Math.max(0.45, expectedSpan * 0.62);
     const expectedStartScaled = audioStart0 + (anchors[lrcIdx].startSec - lrcStart0) * tempoScale;
 
-    for (let j = i; j <= M; j++) {
-      // 允许第 i 句消费 [j-k .. j-1] 共 k 个连续岛
+    for (let j = i; j <= M - (N - i); j++) {
       const maxK = Math.min(maxMerge, j - (i - 1));
       for (let k = 1; k <= maxK; k++) {
         const prevJ = j - k;
@@ -903,29 +904,29 @@ export function refineBoundsWithLrcAnchors(
         const lastIsl = islands[j - 1];
         const combinedDur = lastIsl.endSec - firstIsl.startSec;
 
-        // 合并惩罚：若把多个岛合到同一句，岛之间的静音越长惩罚越重（防止把两句合在一起）
+        // 合并代价：句内短停顿（0.2~0.4s）代价低，句间长停顿（>1.0s）代价高
         let mergePenalty = 0;
         for (let m = prevJ; m < j - 1; m++) {
           const internalGap = islands[m + 1].startSec - islands[m].endSec;
-          mergePenalty += 0.35 + internalGap * 2.2;
+          mergePenalty += internalGap * 1.8;
         }
 
         // 时长偏差代价
-        const durErr = Math.abs(combinedDur - expectedSpeechDur) * 0.85;
+        const durErr = Math.abs(combinedDur - expectedSpeechDur) * 0.8;
 
-        // 相对平滑漂移代价：比较「本句与上一句的实际起点间隔」vs「LRC 间隔 * tempoScale」
+        // 相对节奏间隔代价
         let rhythmCost = 0;
         if (i >= 2 && parent[i - 1][prevJ]) {
           const prevStartIsl = islands[parent[i - 1][prevJ]!.startIsland];
           const actualStep = firstIsl.startSec - prevStartIsl.startSec;
           const expectedStep = (anchors[lrcIdx].startSec - anchors[lrcIdx - 1].startSec) * tempoScale;
-          rhythmCost = Math.abs(actualStep - expectedStep) * 1.1;
+          rhythmCost = Math.abs(actualStep - expectedStep) * 1.0;
         } else {
-          rhythmCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.5;
+          rhythmCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.4;
         }
 
-        // 轻度全局位置牵引（防止无限制漂移，但权重低以容忍 2~6s 英/美音累计语速差）
-        const globalDriftCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.18;
+        // 全局等比位置牵引
+        const globalDriftCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.25;
 
         const cost = dp[i - 1][prevJ] + mergePenalty + durErr + rhythmCost + globalDriftCost;
         if (cost < dp[i][j]) {
@@ -936,23 +937,9 @@ export function refineBoundsWithLrcAnchors(
     }
   }
 
-  // 选择最优结束位置 bestJ（允许音频末尾剩余若干多余的“叮”声/片尾预告岛被自动忽略！）
-  let bestJ = M;
-  let bestTotal = INF;
-  for (let j = N; j <= M; j++) {
-    if (dp[N][j] >= INF) continue;
-    // 只有当剩余尾部非常长且像正文时才略微惩罚，末尾短提示音/片尾几乎零惩罚
-    const trailingCount = M - j;
-    const trailingPenalty = trailingCount * 0.35;
-    if (dp[N][j] + trailingPenalty < bestTotal) {
-      bestTotal = dp[N][j] + trailingPenalty;
-      bestJ = j;
-    }
-  }
-
-  // 回溯得到每句对应的精确语音岛区间
+  // 强制回溯自 dp[N][M]：保证 100% 铺满全部有效正文语音岛，绝不漏掉后半篇！
   const matchedIslands: Array<{ startSec: number; endSec: number }> = Array(N);
-  let curJ = bestJ;
+  let curJ = M;
   for (let i = N; i >= 1; i--) {
     const p = parent[i][curJ];
     if (!p) {
