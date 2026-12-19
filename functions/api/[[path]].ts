@@ -28,6 +28,7 @@ interface Env {
   DB?: D1Database;
   AUDIO_BUCKET?: R2Bucket;
   ADMIN_KEY?: string;
+  ADMIN_KEY_HASH?: string;
 }
 
 interface EventContext {
@@ -46,16 +47,100 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-function verifyAdmin(request: Request, env: Env): Response | null {
-  const configured = env.ADMIN_KEY?.trim();
-  if (!configured) {
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim().toLowerCase();
+  const out = new Uint8Array(Math.floor(clean.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) {
+    s += bytes[i].toString(16).padStart(2, '0');
+  }
+  return s;
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ba = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ba.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+async function verifyPasswordHash(provided: string, storedHash: string): Promise<boolean> {
+  const trimmed = storedHash.trim();
+  const enc = new TextEncoder();
+
+  // 标准格式：pbkdf2-sha256$<iterations>$<salt_hex>$<hash_hex>
+  if (trimmed.startsWith('pbkdf2-sha256$')) {
+    const parts = trimmed.split('$');
+    if (parts.length !== 4) return false;
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3].toLowerCase();
+    if (!Number.isFinite(iterations) || iterations < 1000 || !saltHex || !expectedHex) {
+      return false;
+    }
+    const salt = hexToBytes(saltHex);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(provided),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        hash: 'SHA-256',
+        salt,
+        iterations,
+      },
+      keyMaterial,
+      256
+    );
+    return timingSafeEqualStr(bytesToHex(new Uint8Array(bits)), expectedHex);
+  }
+
+  // 兼容纯 SHA-256 hex
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(provided));
+  return timingSafeEqualStr(bytesToHex(new Uint8Array(digest)), trimmed.toLowerCase());
+}
+
+async function verifyAdmin(request: Request, env: Env): Promise<Response | null> {
+  const configuredPlain = env.ADMIN_KEY?.trim();
+  const configuredHash = env.ADMIN_KEY_HASH?.trim();
+
+  if (!configuredPlain && !configuredHash) {
     return jsonResponse(
-      { error: '云端未配置 ADMIN_KEY 环境变量，请先在 Cloudflare Pages 后台设置管理员密钥' },
+      { error: '云端未配置 ADMIN_KEY 或 ADMIN_KEY_HASH，请先在 wrangler.toml 或 Cloudflare 控制台设置管理员密钥' },
       500
     );
   }
+
   const provided = request.headers.get('X-Admin-Key')?.trim();
-  if (!provided || provided !== configured) {
+  if (!provided) {
+    return jsonResponse({ error: '管理员密钥无效或无权限' }, 401);
+  }
+
+  if (configuredPlain) {
+    if (!timingSafeEqualStr(provided, configuredPlain)) {
+      return jsonResponse({ error: '管理员密钥无效或无权限' }, 401);
+    }
+    return null;
+  }
+
+  const ok = await verifyPasswordHash(provided, configuredHash!);
+  if (!ok) {
     return jsonResponse({ error: '管理员密钥无效或无权限' }, 401);
   }
   return null;
@@ -143,7 +228,7 @@ export async function onRequest(context: EventContext): Promise<Response> {
       ok: Boolean(env.DB),
       hasDb: Boolean(env.DB),
       hasBucket: Boolean(env.AUDIO_BUCKET),
-      hasAdminKey: Boolean(env.ADMIN_KEY),
+      hasAdminKey: Boolean(env.ADMIN_KEY?.trim() || env.ADMIN_KEY_HASH?.trim()),
     });
   }
 
@@ -191,7 +276,7 @@ export async function onRequest(context: EventContext): Promise<Response> {
   }
 
   // ======================== 以下为管理员鉴权接口 ========================
-  const authErr = verifyAdmin(request, env);
+  const authErr = await verifyAdmin(request, env);
   if (authErr) return authErr;
 
   if (subPath === 'admin/verify' && method === 'POST') {
