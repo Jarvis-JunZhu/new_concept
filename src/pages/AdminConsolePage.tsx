@@ -5,7 +5,6 @@ import {
   Plus,
   Trash2,
   Pencil,
-  CloudUpload,
   CheckCircle2,
   AlertCircle,
   Loader2,
@@ -24,11 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BookMeta, LessonData } from '../types/lesson';
-import {
-  DEFAULT_BOOKS,
-  buildAutoStages,
-  loadBuiltinNce2SeedLessons,
-} from '../config/curriculum';
+import { buildAutoStages } from '../config/curriculum';
 import {
   adminCleanupLegacyR2Audio,
   adminDeleteBook,
@@ -88,8 +83,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   const [bPublished, setBPublished] = useState(true);
   const [savingBook, setSavingBook] = useState(false);
 
-  // 一键迁移 / 批量 AI 翻译 / 筛选状态
-  const [migratingNce2, setMigratingNce2] = useState(false);
+  // 批量 AI 翻译 / 筛选状态
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyMissingZh, setOnlyMissingZh] = useState(false);
   const [isBatchTranslating, setIsBatchTranslating] = useState(false);
@@ -275,26 +269,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
     }
   };
 
-  /** 一键初始化新概念 2 (96 课) 到云端 D1 */
-  const handleMigrateNce2ToCloud = async () => {
-    setMigratingNce2(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const nce2Meta = DEFAULT_BOOKS.find((b) => b.id === 'nce-2') ?? DEFAULT_BOOKS[0];
-      await adminSaveBook(adminKey, { ...nce2Meta, isPublished: true, sortOrder: 10 });
-      const seedLessons = await loadBuiltinNce2SeedLessons();
-      const count = await adminSaveLessons(adminKey, seedLessons);
-      setNotice(`已成功将《${nce2Meta.shortName}》共 ${count} 课全部写入云端 D1！`);
-      await loadBooks(adminKey, nce2Meta.id);
-      await loadLessons(adminKey, nce2Meta.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '迁移新概念2上云失败');
-    } finally {
-      setMigratingNce2(false);
-    }
-  };
-
   const isMissingZh = (zh?: string) => {
     const t = (zh ?? '').trim();
     return !t || t === '（未提供对应中文翻译）';
@@ -383,8 +357,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   };
 
   const selectedBook = books.find((b) => b.id === selectedBookId) ?? null;
-  const nce2CloudBook = books.find((b) => b.id === 'nce-2');
-  const showMigrateNce2Btn = !nce2CloudBook || (nce2CloudBook.readyCount ?? 0) < 96;
 
   if (!unlocked) {
     return (
@@ -509,19 +481,6 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
             </button>
           )}
 
-          {showMigrateNce2Btn && (
-            <button
-              type="button"
-              disabled={migratingNce2}
-              onClick={() => void handleMigrateNce2ToCloud()}
-              className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-emerald-400 text-emerald-400 disabled:opacity-50"
-              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'rgba(16,185,129,0.4)' }}
-            >
-              {migratingNce2 ? <Loader2 className="w-4 h-4 animate-spin" /> : <CloudUpload className="w-4 h-4" />}
-              <span>{migratingNce2 ? '正在迁移 96 课...' : '一键导入新概念2 (96课) 上云'}</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={openNewBookModal}
@@ -595,7 +554,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
               style={{ color: 'var(--text-muted)' }}
             >
               <div>暂无云端教材</div>
-              <div>可点击右上角「新建云端教材」或「一键导入新概念2」</div>
+              <div>可点击右上角「新建云端教材」后导入 MP3 + LRC 字幕</div>
             </div>
           ) : (
             <div className="space-y-2.5">

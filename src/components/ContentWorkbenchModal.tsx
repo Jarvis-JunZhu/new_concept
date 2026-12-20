@@ -649,30 +649,34 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     setWhisperChunks([]);
     if (fileName) setLrcFileName(fileName);
     setPendingLrcText(null);
+    pushUndoSnapshot(audioRows);
 
     const snapped = refineBoundsWithLrcAnchors(
       data.mono,
       data.sampleRate,
       data.durationSec,
-      parsed.segments.map((s) => ({ startSec: s.startSec, endSec: s.endSec }))
+      parsed.segments.map((s) => ({
+        startSec: s.startSec,
+        endSec: s.endSec,
+        text: s.en,
+      }))
     );
 
+    // 100% 纯净使用导入的 LRC 文本、译文与时间戳，不混入旧课文文本
     const next: EditableAudioRow[] = parsed.segments.map((seg, idx) => {
       const b = snapped[idx] ?? seg;
       const sliced = sliceSingleSegment(data, idx, b.startSec, b.endSec);
-      const ref = findBestRef(seg.en, referenceSentences);
-      const fallbackZh = ref?.zh && ref.zh !== '（未提供对应中文翻译）' ? ref.zh : '';
       return {
         ...sliced,
         uid: `lrc-${idx}-${Date.now()}`,
         en: seg.en,
-        zh: seg.zh || fallbackZh,
-        matchedOriginalEn: ref?.en,
+        zh: seg.zh,
         anchorStartSec: seg.startSec,
         anchorEndSec: seg.endSec,
       };
     });
     replaceAudioRows(next);
+    if (next[0]) setSelectedAudioUid(next[0].uid);
     return next.length;
   };
 

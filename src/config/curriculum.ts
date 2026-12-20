@@ -88,18 +88,6 @@ export const DEFAULT_BOOKS: BookMeta[] = [
 
 export const DEFAULT_LESSONS: LessonData[] = [];
 
-/**
- * 仅管理员后台点击“一键迁移经典新概念2上云”时按需动态加载，普通用户端首屏零加载
- */
-export async function loadBuiltinNce2SeedLessons(): Promise<LessonData[]> {
-  const mod = await import('./nce2Lessons.json');
-  return ((mod.default ?? []) as LessonData[]).map((item) => ({
-    ...item,
-    grammarClozes: item.grammarClozes ?? [],
-    syntaxOrders: item.syntaxOrders ?? [],
-  }));
-}
-
 export const DEFAULT_CURRICULUM_CONFIG: CurriculumConfig = {
   version: 1,
   books: DEFAULT_BOOKS,
