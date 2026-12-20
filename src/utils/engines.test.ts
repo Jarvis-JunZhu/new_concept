@@ -28,7 +28,9 @@ import {
   alignSentencesWithWhisperWords,
   autoSegmentBySilence,
   computeAutoSliceBoundaries,
+  findSpeechIslandsInRange,
   groupWhisperChunksIntoSentences,
+  refineBoundsWithLrcAnchors,
   snapSegmentsToSilence,
 } from './audioSlicer';
 import { splitAudioIntoSpeechWindows } from './audioVad';
@@ -644,6 +646,51 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(aligned[5].startSec).toBeLessThanOrEqual(21.5);
     expect(aligned[5].endSec).toBeGreaterThanOrEqual(23.4);
     expect(aligned[5].endSec).toBeLessThanOrEqual(24.0);
+  });
+
+  it('不应误删末尾真实短句（0.8s 同频人声），从而避免把 Listen to the tape... 拆成两句造成全局错位', () => {
+    const sr = 16000;
+    const totalSec = 22;
+    const pcm = new Float32Array(sr * totalSec);
+    // 5 句：第 3 句含 0.59s 句内停顿，第 5 句是 0.8s 短句且距前句 1.4s（与前句同频人声，不是“叮”）
+    const realRanges: Array<[number, number]> = [
+      [1.0, 2.2],
+      [3.2, 4.5],
+      [6.4, 7.8],
+      [8.39, 10.6],
+      [11.8, 13.6],
+      [15.0, 15.8],
+    ];
+    for (const [s, e] of realRanges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.12);
+      }
+    }
+
+    const aligned = refineBoundsWithLrcAnchors(pcm, sr, totalSec, [
+      { startSec: 1.0, endSec: 2.3, text: 'Lesson 9' },
+      { startSec: 3.1, endSec: 4.6, text: 'How are you today?' },
+      {
+        startSec: 6.3,
+        endSec: 10.7,
+        text: 'Listen to the tape then answer this question.',
+      },
+      { startSec: 11.7, endSec: 13.8, text: 'How is Emma?' },
+      { startSec: 14.9, endSec: 16.0, text: 'Fine.' },
+    ]);
+
+    expect(aligned).toHaveLength(5);
+    // 第 3 句必须完整包含 6.4~10.6（不可被拆开）
+    expect(aligned[2].startSec).toBeLessThanOrEqual(6.4);
+    expect(aligned[2].endSec).toBeGreaterThanOrEqual(10.6);
+    // 第 5 句必须保留末尾 15.0~15.8 短句，绝不能被当成“叮”删掉
+    expect(aligned[4].startSec).toBeLessThanOrEqual(15.0);
+    expect(aligned[4].endSec).toBeGreaterThanOrEqual(15.8);
+
+    // 校验 findSpeechIslandsInRange 能找到末尾剩余语音岛，供「并下音」自动认领
+    const tail = findSpeechIslandsInRange(pcm, sr, totalSec, 13.7, totalSec);
+    expect(tail).toHaveLength(1);
+    expect(tail[0].startSec).toBeCloseTo(15.0, 1);
   });
 });
 

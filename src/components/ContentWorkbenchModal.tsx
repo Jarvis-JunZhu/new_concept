@@ -35,6 +35,7 @@ import {
   autoSegmentBySilence,
   decodeAndConcatAudioBlobs,
   decodeLessonAudioFile,
+  findSpeechIslandsInRange,
   groupWhisperChunksIntoSentences,
   refineBoundsWithLrcAnchors,
   sliceSingleSegment,
@@ -683,6 +684,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
           audioRows.map((r) => ({
             startSec: r.anchorStartSec!,
             endSec: r.anchorEndSec!,
+            text: r.en,
           }))
         )
       : hasRefAnchors
@@ -693,6 +695,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
           referenceSentences.map((s) => ({
             startSec: s.startSec!,
             endSec: s.endSec!,
+            text: s.en,
           }))
         )
       : alignAudioToTargetSentences(
@@ -756,6 +759,64 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     });
   };
 
+  /**
+   * 仅合并音频、保留全部文字不变：
+   * 将下一句的音频区间并入当前句，后续句音频整体后移一格，末句自动认领末尾剩余语音波形。
+   * 专门一键修复「某句被切成两段 → 后续文字与音频整体错位一格 + 结尾多出一段波形」的情况。
+   */
+  const handleMergeNextAudioKeepText = (idx: number) => {
+    if (!decoded || idx < 0 || idx >= audioRows.length - 1) return;
+    stopSegPreview();
+    setError(null);
+    setAudioRows((prev) => {
+      const n = prev.length;
+      if (idx < 0 || idx >= n - 1) return prev;
+
+      const oldLastEnd = prev[n - 1].endSec;
+      const tailIslands = findSpeechIslandsInRange(
+        decoded.mono,
+        decoded.sampleRate,
+        decoded.durationSec,
+        Math.min(decoded.durationSec, oldLastEnd + 0.05),
+        decoded.durationSec,
+        0.28
+      );
+
+      let lastStart: number;
+      let lastEnd: number;
+      if (tailIslands.length > 0) {
+        const firstTail = tailIslands[0];
+        const lastTail = tailIslands[tailIslands.length - 1];
+        lastStart = Number(
+          Math.max(oldLastEnd, firstTail.startSec - 0.08).toFixed(2)
+        );
+        lastEnd = Number(
+          Math.min(decoded.durationSec, Math.max(lastStart + 0.15, lastTail.endSec + 0.14)).toFixed(2)
+        );
+      } else {
+        lastStart = Number(Math.min(decoded.durationSec - 0.15, oldLastEnd).toFixed(2));
+        lastEnd = Number(decoded.durationSec.toFixed(2));
+      }
+
+      const nextBounds = prev.map((r, i) => {
+        if (i < idx) return { startSec: r.startSec, endSec: r.endSec };
+        if (i === idx) return { startSec: r.startSec, endSec: prev[idx + 1].endSec };
+        if (i < n - 1) return { startSec: prev[i + 1].startSec, endSec: prev[i + 1].endSec };
+        return { startSec: lastStart, endSec: lastEnd };
+      });
+
+      return prev.map((row, i) => {
+        const b = nextBounds[i];
+        if (b.startSec === row.startSec && b.endSec === row.endSec) return row;
+        URL.revokeObjectURL(row.url);
+        return {
+          ...row,
+          ...sliceSingleSegment(decoded, i, b.startSec, b.endSec),
+        };
+      });
+    });
+  };
+
   const handleUpdateBoundary = (uid: string, nextStart: number, nextEnd: number) => {
     if (!decoded) return;
     stopSegPreview();
@@ -805,6 +866,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       audioRows.map((r) => ({
         startSec: r.anchorStartSec ?? r.startSec,
         endSec: r.anchorEndSec ?? r.endSec,
+        text: r.en,
       }))
     );
     setAudioRows((prev) =>
@@ -1939,10 +2001,25 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                                   }}
                                   className="px-2 py-1 rounded-lg border text-purple-400 flex items-center gap-1 cursor-pointer hover:bg-purple-500/10"
                                   style={{ borderColor: 'rgba(168,85,247,0.35)' }}
-                                  title="把这句的文字和音频无缝合并到上一句"
+                                  title="把这句的文字和音频无缝合并到上一句（句数 -1）"
                                 >
                                   <Merge className="w-3 h-3" />
                                   <span>并入上句</span>
+                                </button>
+                              )}
+                              {idx < audioRows.length - 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMergeNextAudioKeepText(idx);
+                                  }}
+                                  className="px-2 py-1 rounded-lg border text-cyan-400 flex items-center gap-1 cursor-pointer hover:bg-cyan-500/10"
+                                  style={{ borderColor: 'rgba(34,211,238,0.4)' }}
+                                  title="保留全部文字不变：将下一句音频并入本句，后续句音频整体后移一格，末句自动覆盖末尾剩余语音"
+                                >
+                                  <Merge className="w-3 h-3 rotate-180" />
+                                  <span>并下音</span>
                                 </button>
                               )}
                               <button

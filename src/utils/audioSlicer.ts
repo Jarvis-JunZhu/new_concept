@@ -748,6 +748,123 @@ function findBestSilencePoint(
   return minIdx * frameSec;
 }
 
+/** 计算给定时间段内 PCM 的过零率（ZCR，每秒过零次数 / 2） */
+function computeZcrHz(
+  mono: Float32Array,
+  sampleRate: number,
+  startSec: number,
+  endSec: number
+): number {
+  const s = Math.max(0, Math.floor(startSec * sampleRate));
+  const e = Math.min(mono.length, Math.ceil(endSec * sampleRate));
+  if (e - s < 2) return 0;
+  let crossings = 0;
+  let prev = mono[s];
+  for (let i = s + 1; i < e; i++) {
+    const curr = mono[i];
+    if ((prev >= 0 && curr < 0) || (prev < 0 && curr >= 0)) crossings++;
+    prev = curr;
+  }
+  const dur = Math.max(0.01, (e - s) / sampleRate);
+  return crossings / (2 * dur);
+}
+
+/**
+ * 提取指定时间范围内的有效语音岛（Speech Islands），起终点落在平坦无波静音区
+ */
+export function findSpeechIslandsInRange(
+  mono: Float32Array,
+  sampleRate: number,
+  totalDurationSec: number,
+  minStartSec = 0,
+  maxEndSec = totalDurationSec,
+  releaseSec = 0.28
+): Array<{ startSec: number; endSec: number }> {
+  if (mono.length === 0 || totalDurationSec <= 0.1) return [];
+  const env = computeSpeechEnvelope(mono, sampleRate, 0.01);
+  const { energies, frameSec, quietThresh, speechThresh, frameCount } = env;
+  const fStart = Math.max(0, Math.floor(minStartSec / frameSec));
+  const fEnd = Math.min(frameCount, Math.ceil(maxEndSec / frameSec));
+  const releaseFrames = Math.max(5, Math.round(releaseSec / frameSec));
+
+  const islands: Array<{ startSec: number; endSec: number }> = [];
+  let inSpeech = false;
+  let startF = fStart;
+  let quietCount = 0;
+
+  for (let f = fStart; f < fEnd; f++) {
+    const e = energies[f];
+    if (!inSpeech) {
+      if (e >= speechThresh) {
+        inSpeech = true;
+        let backF = f;
+        while (backF > fStart && energies[backF - 1] > quietThresh) backF--;
+        startF = backF;
+        quietCount = 0;
+      }
+    } else {
+      if (e <= quietThresh) {
+        quietCount++;
+        if (quietCount >= releaseFrames) {
+          const endF = Math.max(startF + 1, f - quietCount + 1);
+          if ((endF - startF) * frameSec >= 0.12) {
+            islands.push({
+              startSec: Number((startF * frameSec).toFixed(2)),
+              endSec: Number((endF * frameSec).toFixed(2)),
+            });
+          }
+          inSpeech = false;
+          quietCount = 0;
+        }
+      } else {
+        quietCount = 0;
+      }
+    }
+  }
+  if (inSpeech) {
+    const endF = fEnd - quietCount;
+    if ((endF - startF) * frameSec >= 0.12) {
+      islands.push({
+        startSec: Number((startF * frameSec).toFixed(2)),
+        endSec: Number(Math.min(maxEndSec, endF * frameSec).toFixed(2)),
+      });
+    }
+  }
+  return islands;
+}
+
+/**
+ * 谨慎判断最后一个语音岛是否为片尾孤立提示音（“叮”）：
+ * 绝不连删真实人声短句（如 "Fine." / "Thanks." / "Goodbye."）
+ */
+function isLikelyTrailingChime(
+  mono: Float32Array,
+  sampleRate: number,
+  islands: Array<{ startSec: number; endSec: number }>
+): boolean {
+  if (islands.length < 2) return false;
+  const last = islands[islands.length - 1];
+  const prev = islands[islands.length - 2];
+  const lastDur = last.endSec - last.startSec;
+  const gap = last.startSec - prev.endSec;
+
+  if (lastDur > 1.1 || gap < 0.85) return false;
+  // 极短且远离前句的孤立脉冲大概率是提示音（留 0.1s 包络余量）
+  if (lastDur <= 0.6) return true;
+  // 与前句间隔极大（>= 2.2s）且很短的尾部音也判为片尾提示音
+  if (gap >= 2.2 && lastDur <= 1.0) return true;
+
+  // 对比过零率：提示音“叮”多为高频窄带纯音，过零率显著高于正常人声中位数
+  const sampleZcrs = islands
+    .slice(0, -1)
+    .map((isl) => computeZcrHz(mono, sampleRate, isl.startSec, isl.endSec))
+    .sort((a, b) => a - b);
+  const medianZcr = sampleZcrs[Math.floor(sampleZcrs.length / 2)] ?? 0;
+  const lastZcr = computeZcrHz(mono, sampleRate, last.startSec, last.endSec);
+
+  return medianZcr > 0 && lastZcr >= medianZcr * 1.45;
+}
+
 /**
  * LRC 锚点引导 + 抗语速漂移的语音岛全局 DP 对齐算法：
  * 彻底解决「美音 LRC 字幕 + 英音 MP3 录音」越往后累计时间差 2~6 秒导致的错位与切波形问题！
@@ -820,15 +937,9 @@ export function refineBoundsWithLrcAnchors(
     }
   }
 
-  // 提前剔除音频末尾孤立的短促提示音（如新概念结尾常见的“叮”声：时长 <= 1.1s 且与前句间隔 >= 0.85s）
-  while (rawIslands.length > N) {
-    const last = rawIslands[rawIslands.length - 1];
-    const prev = rawIslands[rawIslands.length - 2];
-    if (last.endSec - last.startSec <= 1.1 && last.startSec - prev.endSec >= 0.85) {
-      rawIslands.pop();
-    } else {
-      break;
-    }
+  // 谨慎剔除音频末尾最多 1 个孤立提示音（“叮”）：绝不连删末尾真实短句
+  if (rawIslands.length > N && isLikelyTrailingChime(mono, sampleRate, rawIslands)) {
+    rawIslands.pop();
   }
 
   // 若音频语音岛数量少于 N（说明存在多句连读未断开），先把过长的岛拆开直到数量 >= N
@@ -904,14 +1015,17 @@ export function refineBoundsWithLrcAnchors(
         const lastIsl = islands[j - 1];
         const combinedDur = lastIsl.endSec - firstIsl.startSec;
 
-        // 凸合并惩罚：句内短停顿 (<=0.50s) 很容易合并；句间大静音 (>0.50s) 施加重罚，绝不把两句独立句子硬合在一起！
+        // 凸合并惩罚：句内短停顿 (<=knee) 很容易合并；句间大静音 (>knee) 施加重罚，绝不把两句独立句子硬合在一起！
+        // 对较长句子（如 "Listen to the tape, then answer this question."）适当放宽句内停顿容差
+        const anchorTextLen = (anchors[lrcIdx].text ?? '').trim().length;
+        const mergeKnee = anchorTextLen >= 32 ? 0.68 : 0.5;
         let mergePenalty = 0;
         for (let m = prevJ; m < j - 1; m++) {
           const internalGap = Math.max(0, islands[m + 1].startSec - islands[m].endSec);
-          if (internalGap <= 0.5) {
+          if (internalGap <= mergeKnee) {
             mergePenalty += internalGap * 1.2;
           } else {
-            mergePenalty += 0.5 * 1.2 + (internalGap - 0.5) * 7.5;
+            mergePenalty += mergeKnee * 1.2 + (internalGap - mergeKnee) * 7.5;
           }
         }
 
