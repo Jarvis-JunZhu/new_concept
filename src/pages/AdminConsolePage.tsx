@@ -21,6 +21,7 @@ import {
   Languages,
   Search,
   Square,
+  X,
 } from 'lucide-react';
 import type { BookMeta, LessonData } from '../types/lesson';
 import {
@@ -61,6 +62,13 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   const [health, setHealth] = useState<CloudHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 成功提示 4 秒后自动收起，避免长期占屏
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const [books, setBooks] = useState<CloudBookMeta[]>([]);
   const [selectedBookId, setSelectedBookId] = useState<string>('');
@@ -375,6 +383,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   };
 
   const selectedBook = books.find((b) => b.id === selectedBookId) ?? null;
+  const nce2CloudBook = books.find((b) => b.id === 'nce-2');
+  const showMigrateNce2Btn = !nce2CloudBook || (nce2CloudBook.readyCount ?? 0) < 96;
 
   if (!unlocked) {
     return (
@@ -499,16 +509,18 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={migratingNce2}
-            onClick={() => void handleMigrateNce2ToCloud()}
-            className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-emerald-400 text-emerald-400 disabled:opacity-50"
-            style={{ backgroundColor: 'var(--bg-card)', borderColor: 'rgba(16,185,129,0.4)' }}
-          >
-            {migratingNce2 ? <Loader2 className="w-4 h-4 animate-spin" /> : <CloudUpload className="w-4 h-4" />}
-            <span>{migratingNce2 ? '正在迁移 96 课...' : '一键导入新概念2 (96课) 上云'}</span>
-          </button>
+          {showMigrateNce2Btn && (
+            <button
+              type="button"
+              disabled={migratingNce2}
+              onClick={() => void handleMigrateNce2ToCloud()}
+              className="px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:border-emerald-400 text-emerald-400 disabled:opacity-50"
+              style={{ backgroundColor: 'var(--bg-card)', borderColor: 'rgba(16,185,129,0.4)' }}
+            >
+              {migratingNce2 ? <Loader2 className="w-4 h-4 animate-spin" /> : <CloudUpload className="w-4 h-4" />}
+              <span>{migratingNce2 ? '正在迁移 96 课...' : '一键导入新概念2 (96课) 上云'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -533,16 +545,36 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
       </div>
 
       {error && (
-        <div className="p-3.5 rounded-2xl border bg-rose-500/10 border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
+        <div className="p-3.5 rounded-2xl border bg-rose-500/10 border-rose-500/30 text-rose-400 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="p-1 rounded-lg hover:bg-rose-500/15 cursor-pointer shrink-0"
+            title="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
       {notice && (
-        <div className="p-3.5 rounded-2xl border bg-emerald-500/10 border-emerald-500/35 text-emerald-400 text-xs flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>{notice}</span>
+        <div className="p-3.5 rounded-2xl border bg-emerald-500/10 border-emerald-500/35 text-emerald-400 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-1 rounded-lg hover:bg-emerald-500/15 cursor-pointer shrink-0"
+            title="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

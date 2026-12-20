@@ -19,6 +19,8 @@ import {
   Merge,
   Scissors,
   Plus,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import { AudioWaveformEditor } from './AudioWaveformEditor';
 import type { BookId, BookMeta, LessonData, SentenceItem } from '../types/lesson';
@@ -87,6 +89,32 @@ interface EditableAudioRow extends AudioSliceSegment {
   anchorEndSec?: number;
 }
 
+interface AudioRowSnapshot {
+  uid: string;
+  startSec: number;
+  endSec: number;
+  en: string;
+  zh: string;
+  matchedOriginalEn?: string;
+  anchorStartSec?: number;
+  anchorEndSec?: number;
+}
+
+const MAX_UNDO_STEPS = 40;
+
+function toAudioRowSnapshot(rows: EditableAudioRow[]): AudioRowSnapshot[] {
+  return rows.map((r) => ({
+    uid: r.uid,
+    startSec: r.startSec,
+    endSec: r.endSec,
+    en: r.en,
+    zh: r.zh,
+    matchedOriginalEn: r.matchedOriginalEn,
+    anchorStartSec: r.anchorStartSec,
+    anchorEndSec: r.anchorEndSec,
+  }));
+}
+
 function findBestRef(recognizedEn: string, existing: SentenceItem[]): SentenceItem | null {
   let best: SentenceItem | null = null;
   let bestScore = 0;
@@ -149,6 +177,10 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   const [lrcFileName, setLrcFileName] = useState('');
   const [pendingLrcText, setPendingLrcText] = useState<string | null>(null);
   const [audioRows, setAudioRows] = useState<EditableAudioRow[]>([]);
+  const [undoStack, setUndoStack] = useState<AudioRowSnapshot[][]>([]);
+  const [redoStack, setRedoStack] = useState<AudioRowSnapshot[][]>([]);
+  const audioRowsRef = useRef<EditableAudioRow[]>([]);
+  const lastMergePushRef = useRef<{ key: string; ts: number }>({ key: '', ts: 0 });
   const [audioAlignMode, setAudioAlignMode] = useState<'asr' | 'existing'>('asr');
   const [isRecognizing, setIsRecognizing] = useState(false);
   const [isRestoringProject, setIsRestoringProject] = useState(false);
@@ -305,6 +337,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
           };
         });
         replaceAudioRows(nextRows);
+        clearAudioHistory();
         if (nextRows[0]) setSelectedAudioUid(nextRows[0].uid);
         return;
       }
@@ -342,6 +375,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
         };
       });
       replaceAudioRows(nextRows);
+      clearAudioHistory();
       if (nextRows[0]) setSelectedAudioUid(nextRows[0].uid);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载云端音频波形失败');
@@ -376,12 +410,102 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   }, [mode, isEditing]);
 
   useEffect(() => {
+    audioRowsRef.current = audioRows;
+  }, [audioRows]);
+
+  const clearAudioHistory = () => {
+    setUndoStack([]);
+    setRedoStack([]);
+    lastMergePushRef.current = { key: '', ts: 0 };
+  };
+
+  const pushUndoSnapshot = (rows?: EditableAudioRow[], mergeKey?: string) => {
+    const source = rows ?? audioRowsRef.current;
+    if (source.length === 0) return;
+    const now = Date.now();
+    if (
+      mergeKey &&
+      lastMergePushRef.current.key === mergeKey &&
+      now - lastMergePushRef.current.ts < 650
+    ) {
+      lastMergePushRef.current.ts = now;
+      return;
+    }
+    lastMergePushRef.current = { key: mergeKey ?? '', ts: now };
+    const snap = toAudioRowSnapshot(source);
+    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), snap]);
+    setRedoStack([]);
+  };
+
+  const applyAudioSnapshot = (snapshot: AudioRowSnapshot[]) => {
+    if (!decoded) return;
+    stopSegPreview();
+    const next: EditableAudioRow[] = snapshot.map((item, idx) => ({
+      ...sliceSingleSegment(decoded, idx, item.startSec, item.endSec),
+      uid: item.uid,
+      en: item.en,
+      zh: item.zh,
+      matchedOriginalEn: item.matchedOriginalEn,
+      anchorStartSec: item.anchorStartSec,
+      anchorEndSec: item.anchorEndSec,
+    }));
+    replaceAudioRows(next);
+    if (next.length > 0 && !next.some((r) => r.uid === selectedAudioUid)) {
+      setSelectedAudioUid(next[0].uid);
+    }
+  };
+
+  const handleUndoAudio = () => {
+    if (!decoded || undoStack.length === 0) return;
+    const target = undoStack[undoStack.length - 1];
+    const currentSnap = toAudioRowSnapshot(audioRowsRef.current);
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), currentSnap]);
+    lastMergePushRef.current = { key: '', ts: 0 };
+    applyAudioSnapshot(target);
+  };
+
+  const handleRedoAudio = () => {
+    if (!decoded || redoStack.length === 0) return;
+    const target = redoStack[redoStack.length - 1];
+    const currentSnap = toAudioRowSnapshot(audioRowsRef.current);
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), currentSnap]);
+    lastMergePushRef.current = { key: '', ts: 0 };
+    applyAudioSnapshot(target);
+  };
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (mode !== 'audio' || !decoded) return;
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+      if (isTextInput) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'z' && !e.shiftKey) {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndoAudio();
+        }
+      } else if (lower === 'y' || (lower === 'z' && e.shiftKey)) {
+        if (redoStack.length > 0) {
+          e.preventDefault();
+          handleRedoAudio();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onClose, mode, decoded, undoStack, redoStack]);
 
   const previewEnSentences = useMemo(
     () => (enText.trim() ? splitSentences(enText, false) : []),
@@ -732,12 +856,14 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
 
   const handleOfflineSilenceSlice = () => {
     if (!decoded) return;
+    pushUndoSnapshot(audioRows);
     handleOfflineSilenceSliceFromData(decoded);
   };
 
   /** 将当前音频句与上一句无缝合并（文字拼接 + 音频时间合并重新裁剪） */
   const handleMergeAudioRowUp = (idx: number) => {
     if (!decoded || idx <= 0) return;
+    pushUndoSnapshot(audioRows);
     stopSegPreview();
     setAudioRows((prev) => {
       const upper = prev[idx - 1];
@@ -766,6 +892,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
    */
   const handleMergeNextAudioKeepText = (idx: number) => {
     if (!decoded || idx < 0 || idx >= audioRows.length - 1) return;
+    pushUndoSnapshot(audioRows);
     stopSegPreview();
     setError(null);
     setAudioRows((prev) => {
@@ -835,9 +962,12 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       const clampedEndMin = Math.min(maxEndAllowed, safeStart + 0.15);
       const safeEnd = Number(Math.max(clampedEndMin, Math.min(maxEndAllowed, nextEnd)).toFixed(2));
 
+      const targetRow = prev[targetIdx];
+      if (targetRow.startSec === safeStart && targetRow.endSec === safeEnd) return prev;
+      pushUndoSnapshot(prev, `boundary-${uid}`);
+
       return prev.map((row, idx) => {
         if (row.uid !== uid) return row;
-        if (row.startSec === safeStart && row.endSec === safeEnd) return row;
         URL.revokeObjectURL(row.url);
         return { ...row, ...sliceSingleSegment(decoded, idx, safeStart, safeEnd) };
       });
@@ -857,6 +987,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   /** 一键基于 LRC/原始锚点 + 静音区局部精修（保留句数与文字 100% 不变，绝不跨句错位） */
   const handleSnapAllToSilence = () => {
     if (!decoded || audioRows.length === 0) return;
+    pushUndoSnapshot(audioRows);
     setError(null);
     stopSegPreview();
     const snapped = refineBoundsWithLrcAnchors(
@@ -882,6 +1013,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   /** 纯静音谷自由自动断句（无需 Whisper 模型，按停顿自动切出干净句子） */
   const handleAutoSegmentBySilence = () => {
     if (!decoded) return;
+    pushUndoSnapshot(audioRows);
     setError(null);
     stopSegPreview();
     const minSilenceSec =
@@ -928,6 +1060,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
       (r) => timeSec > r.startSec + 0.15 && timeSec < r.endSec - 0.15
     );
     if (idx < 0) return;
+    pushUndoSnapshot(audioRows);
     stopSegPreview();
 
     const target = audioRows[idx];
@@ -969,6 +1102,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   /** 在指定时间点插入新句片段 */
   const handleAddAtTime = (timeSec: number) => {
     if (!decoded) return;
+    pushUndoSnapshot(audioRows);
     stopSegPreview();
     const startSec = Number(Math.max(0, Math.min(decoded.durationSec - 0.3, timeSec)).toFixed(2));
     const endSec = Number(Math.min(decoded.durationSec, startSec + 2.5).toFixed(2));
@@ -985,6 +1119,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     const curr = audioRows[idx];
     const nextRow = audioRows[idx + 1];
     if (!curr) return;
+    pushUndoSnapshot(audioRows);
     stopSegPreview();
     const startSec = Number(Math.min(decoded.durationSec - 0.25, curr.endSec).toFixed(2));
     const defaultEnd = nextRow ? Math.max(startSec + 0.5, nextRow.startSec) : startSec + 2.5;
@@ -1036,6 +1171,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
   /** 一键自动翻译（音频识别模式） */
   const handleAutoTranslateAudioMode = async () => {
     if (audioRows.length === 0 || isTranslating) return;
+    pushUndoSnapshot(audioRows);
     setError(null);
     setIsTranslating(true);
     const hasMissing = audioRows.some((r) => !r.zh.trim());
@@ -1797,6 +1933,36 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
 
                   {decoded && audioRows.length > 0 && !isRecognizing && (
                     <>
+                      {decoded && audioRows.length > 0 && !isRecognizing && (
+                        <div
+                          className="inline-flex items-center gap-0.5 p-0.5 rounded-xl border text-[11px]"
+                          style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                        >
+                          <button
+                            type="button"
+                            disabled={undoStack.length === 0}
+                            onClick={handleUndoAudio}
+                            className="px-2 py-1 rounded-lg font-semibold flex items-center gap-1 cursor-pointer hover:bg-slate-500/15 disabled:opacity-35 disabled:cursor-not-allowed"
+                            style={{ color: 'var(--text-primary)' }}
+                            title="撤回上一步调整 (Ctrl+Z)"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                            <span>撤回</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={redoStack.length === 0}
+                            onClick={handleRedoAudio}
+                            className="px-2 py-1 rounded-lg font-semibold flex items-center gap-1 cursor-pointer hover:bg-slate-500/15 disabled:opacity-35 disabled:cursor-not-allowed"
+                            style={{ color: 'var(--text-primary)' }}
+                            title="前进到下一步调整 (Ctrl+Y / Ctrl+Shift+Z)"
+                          >
+                            <Redo2 className="w-3.5 h-3.5" />
+                            <span>前进</span>
+                          </button>
+                        </div>
+                      )}
+
                       {hasMatchedOriginals && (
                         <button
                           type="button"
@@ -2110,6 +2276,7 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  pushUndoSnapshot(audioRows);
                                   stopSegPreview();
                                   setAudioRows((prev) => {
                                     const t = prev.find((r) => r.uid === row.uid);
