@@ -977,100 +977,133 @@ export function refineBoundsWithLrcAnchors(
     return anchors.map((a) => ({ startSec: a.startSec, endSec: a.endSec }));
   }
 
-  // 2. 按全部有效正文语音岛（已剔除片尾“叮”）计算真实语速伸缩比 tempoScale
+  // 2. 自动识别 LRC 是否跳过了音频开头的标题旁白（如新概念 2/3/4：
+  //    音频 0~9s 朗读 "Lesson 1, Title. First listen..."，而 LRC 第 1 句从 00:09.77 才开始）
   const lrcSpans = anchors.map((a, i) => {
     if (i < N - 1) return Math.max(0.4, anchors[i + 1].startSec - a.startSec);
     return Math.max(0.8, Math.min(5, a.endSec - a.startSec));
   });
   const totalLrcSpan = lrcSpans.reduce((acc, v) => acc + v, 0) || 1;
-  const fullAudioSpan = Math.max(0.5, islands[M - 1].endSec - islands[0].startSec);
-  const tempoScale = Math.max(0.65, Math.min(1.8, fullAudioSpan / totalLrcSpan));
-
   const lrcStart0 = anchors[0].startSec;
-  const audioStart0 = islands[0].startSec;
 
-  // 3. 动态规划：dp[i][j] = 前 i 句对齐到前 j 个语音岛（强制铺满全部 M 个有效正文岛，绝不丢弃后半篇！）
-  const INF = 1e12;
-  const dp: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(INF));
-  const parent: Array<Array<{ prevJ: number; startIsland: number; endIsland: number } | null>> =
-    Array.from({ length: N + 1 }, () => Array(M + 1).fill(null));
+  const canSkipLeadingNarration =
+    lrcStart0 >= 4.0 && islands[0].startSec + 2.5 < lrcStart0 && M > N;
 
-  dp[0][0] = 0;
-
-  const maxMerge = Math.min(5, Math.max(2, M - N + 1));
-
-  for (let i = 1; i <= N; i++) {
-    const lrcIdx = i - 1;
-    const expectedSpan = lrcSpans[lrcIdx] * tempoScale;
-    const expectedSpeechDur = Math.max(0.45, expectedSpan * 0.62);
-    const expectedStartScaled = audioStart0 + (anchors[lrcIdx].startSec - lrcStart0) * tempoScale;
-
-    for (let j = i; j <= M - (N - i); j++) {
-      const maxK = Math.min(maxMerge, j - (i - 1));
-      for (let k = 1; k <= maxK; k++) {
-        const prevJ = j - k;
-        if (dp[i - 1][prevJ] >= INF) continue;
-
-        const firstIsl = islands[prevJ];
-        const lastIsl = islands[j - 1];
-        const combinedDur = lastIsl.endSec - firstIsl.startSec;
-
-        // 凸合并惩罚：句内短停顿 (<=knee) 很容易合并；句间大静音 (>knee) 施加重罚，绝不把两句独立句子硬合在一起！
-        // 对较长句子（如 "Listen to the tape, then answer this question."）适当放宽句内停顿容差
-        const anchorTextLen = (anchors[lrcIdx].text ?? '').trim().length;
-        const mergeKnee = anchorTextLen >= 32 ? 0.68 : 0.5;
-        let mergePenalty = 0;
-        for (let m = prevJ; m < j - 1; m++) {
-          const internalGap = Math.max(0, islands[m + 1].startSec - islands[m].endSec);
-          if (internalGap <= mergeKnee) {
-            mergePenalty += internalGap * 1.2;
-          } else {
-            mergePenalty += mergeKnee * 1.2 + (internalGap - mergeKnee) * 7.5;
-          }
-        }
-
-        // 时长偏差代价
-        const durErr = Math.abs(combinedDur - expectedSpeechDur) * 0.8;
-
-        // 相对节奏间隔代价
-        let rhythmCost = 0;
-        if (i >= 2 && parent[i - 1][prevJ]) {
-          const prevStartIsl = islands[parent[i - 1][prevJ]!.startIsland];
-          const actualStep = firstIsl.startSec - prevStartIsl.startSec;
-          const expectedStep = (anchors[lrcIdx].startSec - anchors[lrcIdx - 1].startSec) * tempoScale;
-          rhythmCost = Math.abs(actualStep - expectedStep) * 1.0;
-        } else {
-          rhythmCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.4;
-        }
-
-        // 全局等比位置牵引
-        const globalDriftCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.25;
-
-        const cost = dp[i - 1][prevJ] + mergePenalty + durErr + rhythmCost + globalDriftCost;
-        if (cost < dp[i][j]) {
-          dp[i][j] = cost;
-          parent[i][j] = { prevJ, startIsland: prevJ, endIsland: j - 1 };
-        }
+  const candidateStarts: number[] = [0];
+  if (canSkipLeadingNarration) {
+    const maxLeadSkip = Math.min(M - N, 6);
+    for (let s = 1; s <= maxLeadSkip; s++) {
+      if (islands[s].startSec <= lrcStart0 + 6.0) {
+        candidateStarts.push(s);
       }
     }
   }
 
-  // 强制回溯自 dp[N][M]：保证 100% 铺满全部有效正文语音岛，绝不漏掉后半篇！
-  const matchedIslands: Array<{ startSec: number; endSec: number }> = Array(N);
-  let curJ = M;
-  for (let i = N; i >= 1; i--) {
-    const p = parent[i][curJ];
-    if (!p) {
-      matchedIslands[i - 1] = islands[Math.min(M - 1, i - 1)];
-      curJ = Math.max(0, curJ - 1);
-    } else {
-      matchedIslands[i - 1] = {
-        startSec: islands[p.startIsland].startSec,
-        endSec: islands[p.endIsland].endSec,
-      };
-      curJ = p.prevJ;
+  const INF = 1e12;
+  const maxMerge = Math.min(5, Math.max(2, M - N + 1));
+
+  let bestTotalCost = INF;
+  let bestMatchedIslands: Array<{ startSec: number; endSec: number }> | null = null;
+
+  for (const leadSkip of candidateStarts) {
+    const audioStart0 = islands[leadSkip].startSec;
+    const fullAudioSpan = Math.max(0.5, islands[M - 1].endSec - audioStart0);
+    const tempoScale = Math.max(0.65, Math.min(1.8, fullAudioSpan / totalLrcSpan));
+
+    // 3. 动态规划：dp[i][j] = 前 i 句对齐到 islands[leadSkip .. j-1]（铺满后续全部正文岛，自动跳过开头旁白）
+    const dp: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(INF));
+    const parent: Array<Array<{ prevJ: number; startIsland: number; endIsland: number } | null>> =
+      Array.from({ length: N + 1 }, () => Array(M + 1).fill(null));
+
+    dp[0][leadSkip] = 0;
+
+    for (let i = 1; i <= N; i++) {
+      const lrcIdx = i - 1;
+      const expectedSpan = lrcSpans[lrcIdx] * tempoScale;
+      const expectedSpeechDur = Math.max(0.45, expectedSpan * 0.62);
+      const expectedStartScaled = audioStart0 + (anchors[lrcIdx].startSec - lrcStart0) * tempoScale;
+
+      for (let j = leadSkip + i; j <= M - (N - i); j++) {
+        const maxK = Math.min(maxMerge, j - (leadSkip + i - 1));
+        for (let k = 1; k <= maxK; k++) {
+          const prevJ = j - k;
+          if (dp[i - 1][prevJ] >= INF) continue;
+
+          const firstIsl = islands[prevJ];
+          const lastIsl = islands[j - 1];
+          const combinedDur = lastIsl.endSec - firstIsl.startSec;
+
+          // 凸合并惩罚：句内短停顿 (<=knee) 很容易合并；句间大静音 (>knee) 施加重罚，绝不把两句独立句子硬合在一起！
+          // 对较长句子（如 "Listen to the tape, then answer this question."）适当放宽句内停顿容差
+          const anchorTextLen = (anchors[lrcIdx].text ?? '').trim().length;
+          const mergeKnee = anchorTextLen >= 32 ? 0.68 : 0.5;
+          let mergePenalty = 0;
+          for (let m = prevJ; m < j - 1; m++) {
+            const internalGap = Math.max(0, islands[m + 1].startSec - islands[m].endSec);
+            if (internalGap <= mergeKnee) {
+              mergePenalty += internalGap * 1.2;
+            } else {
+              mergePenalty += mergeKnee * 1.2 + (internalGap - mergeKnee) * 7.5;
+            }
+          }
+
+          // 时长偏差代价
+          const durErr = Math.abs(combinedDur - expectedSpeechDur) * 0.8;
+
+          // 相对节奏间隔代价
+          let rhythmCost = 0;
+          if (i >= 2 && parent[i - 1][prevJ]) {
+            const prevStartIsl = islands[parent[i - 1][prevJ]!.startIsland];
+            const actualStep = firstIsl.startSec - prevStartIsl.startSec;
+            const expectedStep = (anchors[lrcIdx].startSec - anchors[lrcIdx - 1].startSec) * tempoScale;
+            rhythmCost = Math.abs(actualStep - expectedStep) * 1.0;
+          } else {
+            rhythmCost = Math.abs(firstIsl.startSec - lrcStart0) * 0.45;
+          }
+
+          // 全局等比位置牵引
+          const globalDriftCost = Math.abs(firstIsl.startSec - expectedStartScaled) * 0.25;
+
+          const cost = dp[i - 1][prevJ] + mergePenalty + durErr + rhythmCost + globalDriftCost;
+          if (cost < dp[i][j]) {
+            dp[i][j] = cost;
+            parent[i][j] = { prevJ, startIsland: prevJ, endIsland: j - 1 };
+          }
+        }
+      }
+    }
+
+    // 起始旁白跳过偏好：若跳过的确实落在 lrcStart0 之前，可显著降低与第一句的时间偏差
+    const startOffsetPenalty = canSkipLeadingNarration
+      ? Math.abs(audioStart0 - lrcStart0) * 0.35
+      : 0;
+    const totalCost = dp[N][M] + startOffsetPenalty;
+
+    if (totalCost < bestTotalCost) {
+      bestTotalCost = totalCost;
+      const matched: Array<{ startSec: number; endSec: number }> = Array(N);
+      let curJ = M;
+      for (let i = N; i >= 1; i--) {
+        const p = parent[i][curJ];
+        if (!p) {
+          matched[i - 1] = islands[Math.min(M - 1, leadSkip + i - 1)];
+          curJ = Math.max(leadSkip, curJ - 1);
+        } else {
+          matched[i - 1] = {
+            startSec: islands[p.startIsland].startSec,
+            endSec: islands[p.endIsland].endSec,
+          };
+          curJ = p.prevJ;
+        }
+      }
+      bestMatchedIslands = matched;
     }
   }
+
+  // 回溯最优匹配
+  const matchedIslands =
+    bestMatchedIslands ??
+    anchors.map((_, i) => islands[Math.min(M - 1, i)]);
 
   // 4. 在相邻无波静音区内留出自然余量（前 0.08s / 后 0.14s），100% 落在无波区、绝不交叉
   const result: Array<{ startSec: number; endSec: number }> = [];

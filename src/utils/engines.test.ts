@@ -692,6 +692,37 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(tail).toHaveLength(1);
     expect(tail[0].startSec).toBeCloseTo(15.0, 1);
   });
+
+  it('当 LRC 从 00:09.77 才开始时（新概念2/3/4），DP 应自动跳过开头旁白语音岛', () => {
+    const sr = 16000;
+    const totalSec = 26;
+    const pcm = new Float32Array(sr * totalSec);
+    const realRanges: Array<[number, number]> = [
+      [1.5, 5.4],   // 开头旁白 1: Lesson 1. A private conversation.
+      [6.8, 10.4],  // 开头旁白 2: First listen and then answer the question.
+      [12.8, 16.1], // 正文 LRC #1: Why did the writer complain...
+      [17.0, 19.2], // 正文 LRC #2: Last week I went to the theatre.
+      [20.2, 22.0], // 正文 LRC #3: I had a very good seat.
+    ];
+    for (const [s, e] of realRanges) {
+      for (let i = Math.floor(s * sr); i < Math.floor(e * sr); i++) {
+        pcm[i] = 0.25 * Math.sin(i * 0.12);
+      }
+    }
+
+    const aligned = refineBoundsWithLrcAnchors(pcm, sr, totalSec, [
+      { startSec: 9.77, endSec: 15.91, text: 'Why did the writer complain to the people behind him?' },
+      { startSec: 15.91, endSec: 19.39, text: 'Last week I went to the theatre.' },
+      { startSec: 19.39, endSec: 22.07, text: 'I had a very good seat.' },
+    ]);
+
+    expect(aligned).toHaveLength(3);
+    // 必须跳过 1.5~5.4 和 6.8~10.4 两段开头旁白，直接从 12.8s 开始第 1 句！
+    expect(aligned[0].startSec).toBeGreaterThanOrEqual(11.5);
+    expect(aligned[0].startSec).toBeLessThanOrEqual(12.8);
+    expect(aligned[0].endSec).toBeGreaterThanOrEqual(16.1);
+    expect(aligned[2].endSec).toBeGreaterThanOrEqual(22.0);
+  });
 });
 
 describe('口语评分同音数字与短句流利度', () => {
