@@ -29,6 +29,10 @@ interface Env {
   AUDIO_BUCKET?: R2Bucket;
   ADMIN_KEY?: string;
   ADMIN_KEY_HASH?: string;
+  AGNES_API_KEY?: string;
+  LLM_API_KEY?: string;
+  LLM_BASE_URL?: string;
+  LLM_MODEL?: string;
 }
 
 interface EventContext {
@@ -229,6 +233,7 @@ export async function onRequest(context: EventContext): Promise<Response> {
       hasDb: Boolean(env.DB),
       hasBucket: Boolean(env.AUDIO_BUCKET),
       hasAdminKey: Boolean(env.ADMIN_KEY?.trim() || env.ADMIN_KEY_HASH?.trim()),
+      hasLlmKey: Boolean(env.AGNES_API_KEY?.trim() || env.LLM_API_KEY?.trim()),
     });
   }
 
@@ -281,6 +286,132 @@ export async function onRequest(context: EventContext): Promise<Response> {
 
   if (subPath === 'admin/verify' && method === 'POST') {
     return jsonResponse({ ok: true });
+  }
+
+  // 管理员大模型整篇语境翻译接口（代理 Agnes AI / OpenAI 兼容 API，保护密钥不暴露到前端）
+  if (subPath === 'admin/translate' && method === 'POST') {
+    const apiKey = env.AGNES_API_KEY?.trim() || env.LLM_API_KEY?.trim();
+    if (!apiKey) {
+      return jsonResponse(
+        { error: '云端尚未配置 AGNES_API_KEY 密钥，请先在 Cloudflare 运行时变量和密钥中添加 Secret' },
+        503
+      );
+    }
+
+    const body = (await request.json()) as {
+      sentences?: unknown;
+      title?: string;
+    };
+    const sentences = Array.isArray(body.sentences)
+      ? body.sentences.map((s) => String(s ?? '').trim())
+      : [];
+    if (sentences.length === 0) {
+      return jsonResponse({ error: 'sentences 不能为空' }, 400);
+    }
+
+    const baseUrl = (env.LLM_BASE_URL?.trim() || 'https://apihub.agnes-ai.com/v1').replace(/\/+$/, '');
+    const model = env.LLM_MODEL?.trim() || 'agnes-3.0-flash';
+    const numbered = sentences.map((s, i) => `${i + 1}. ${s}`).join('\n');
+    const titleHint = body.title?.trim() ? `（课文标题：${body.title.trim()}）` : '';
+
+    const systemPrompt =
+      '你是资深《新概念英语》正版教材翻译专家。' +
+      '请结合整篇对话或短文的上下文语境，将用户提供的编号英文句子逐句翻译为地道、自然、准确的简体中文（符合教材译文风格，如 "My coat and my umbrella please." 译为 "请把我的外套和雨伞给我。"，"Pardon?" 译为 "对不起，请再说一遍。"，"Number five." 译为 "五号。"）。' +
+      '严格按相同编号输出（每行格式：`1. 中文译文`），总行数必须与输入完全一致，不要添加任何多余解释、前言、后记或 Markdown 代码块。';
+
+    const llmRes = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: `${titleHint}\n${numbered}`.trim() },
+        ],
+      }),
+    });
+
+    const llmRaw = await llmRes.text();
+    if (!llmRes.ok) {
+      return jsonResponse(
+        { error: `大模型翻译请求失败 (${llmRes.status}): ${llmRaw.slice(0, 200)}` },
+        502
+      );
+    }
+
+    let content = '';
+    try {
+      const llmJson = JSON.parse(llmRaw) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      content = llmJson.choices?.[0]?.message?.content?.trim() ?? '';
+    } catch {
+      return jsonResponse({ error: '大模型返回格式异常' }, 502);
+    }
+
+    // 清理可能包裹的 Markdown 代码块
+    const cleaned = content
+      .replace(/^```(?:json|text)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let translations: string[] = [];
+
+    // 优先尝试解析 JSON 数组
+    if (cleaned.startsWith('[')) {
+      try {
+        const arr = JSON.parse(cleaned) as unknown[];
+        if (Array.isArray(arr) && arr.length === sentences.length) {
+          translations = arr.map((item) => String(item ?? '').trim());
+        }
+      } catch {
+        // 回退按行解析
+      }
+    }
+
+    // 按编号行解析（如 "1. 对不起，先生。"）
+    if (translations.length !== sentences.length) {
+      const rawLines = cleaned
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      const indexedMap = new Map<number, string>();
+      for (const line of rawLines) {
+        const m = /^(\d{1,3})\s*[.、:：)\]]\s*(.+)$/.exec(line);
+        if (m) {
+          const idx = Number(m[1]) - 1;
+          const val = m[2].replace(/^["“]|["”]$/g, '').trim();
+          if (idx >= 0 && idx < sentences.length) {
+            indexedMap.set(idx, val);
+          }
+        }
+      }
+
+      if (indexedMap.size === sentences.length) {
+        translations = sentences.map((_, i) => indexedMap.get(i) ?? '');
+      } else if (rawLines.length === sentences.length) {
+        translations = rawLines.map((l) =>
+          l
+            .replace(/^\d{1,3}\s*[.、:：)\]]\s*/, '')
+            .replace(/^["“]|["”]$/g, '')
+            .trim()
+        );
+      }
+    }
+
+    if (translations.length !== sentences.length) {
+      return jsonResponse(
+        { error: `大模型返回行数与原句不一致（期望 ${sentences.length} 句）` },
+        502
+      );
+    }
+
+    return jsonResponse({ ok: true, model, translations });
   }
 
   if (subPath === 'admin/books' && method === 'GET') {

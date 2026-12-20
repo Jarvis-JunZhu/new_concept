@@ -1,3 +1,5 @@
+import { adminTranslateSentences } from './cloudApi';
+
 /**
  * 零配置英译中自动翻译引擎：
  * 1. 内置英语口语与教材高频短句地道译法，避免无上下文机翻闹笑话（如 Pardon? -> 赦免?）；
@@ -121,11 +123,33 @@ export async function translateEnSentenceToZh(en: string): Promise<string> {
  */
 export async function translateEnSentencesBatch(
   sentences: string[],
-  onProgress?: (done: number, total: number, index: number, zh: string) => void
+  onProgress?: (done: number, total: number, index: number, zh: string) => void,
+  options?: { adminKey?: string; title?: string }
 ): Promise<string[]> {
   const results = new Array<string>(sentences.length).fill('');
   const total = sentences.length;
   if (total === 0) return results;
+
+  // 0. 管理员后台优先调用云端 Agnes AI 大模型整篇语境翻译
+  if (options?.adminKey?.trim()) {
+    try {
+      const llmResults = await adminTranslateSentences(
+        options.adminKey,
+        sentences,
+        options.title
+      );
+      if (Array.isArray(llmResults) && llmResults.length === total) {
+        for (let i = 0; i < total; i++) {
+          const finalZh = llmResults[i]?.trim() || matchBuiltinTranslation(sentences[i]) || '';
+          results[i] = finalZh;
+          onProgress?.(i + 1, total, i, finalZh);
+        }
+        return results;
+      }
+    } catch {
+      // 未配置 AGNES_API_KEY 或接口异常时，自动回退免费翻译
+    }
+  }
 
   // 1. 先尝试整篇带上下文翻译（单次请求，上下文连贯，且长度受控 <= 2500 字符）
   const joined = sentences.map((s) => s.trim().replace(/\r?\n+/g, ' ')).join('\n');

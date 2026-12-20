@@ -181,3 +181,18 @@ export async function adminUploadAudioSlice(
   const data = await parseJsonSafe<{ ok: boolean; url: string }>(res);
   return data.url;
 }
+
+/** 管理员调用云端大模型代理（Agnes AI）整篇语境翻译 */
+export async function adminTranslateSentences(
+  adminKey: string,
+  sentences: string[],
+  title?: string
+): Promise<string[]> {
+  const res = await fetch('/api/admin/translate', {
+    method: 'POST',
+    headers: adminHeaders(adminKey, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ sentences, title }),
+  });
+  const data = await parseJsonSafe<{ ok: boolean; translations: string[] }>(res);
+  return data.translations ?? [];
+}

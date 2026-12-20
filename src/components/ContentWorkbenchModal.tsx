@@ -955,9 +955,13 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
     setIsTranslating(true);
     setTranslateProgress(`准备翻译 ${previewEnSentences.length} 句...`);
     try {
-      const translated = await translateEnSentencesBatch(previewEnSentences, (done, total) => {
-        setTranslateProgress(`翻译中 (${done}/${total})...`);
-      });
+      const translated = await translateEnSentencesBatch(
+        previewEnSentences,
+        (done, total) => {
+          setTranslateProgress(`翻译中 (${done}/${total})...`);
+        },
+        { adminKey: cloudAdminKey, title }
+      );
       setZhText(translated.join('\n'));
     } catch (err) {
       setError(err instanceof Error ? err.message : '自动翻译失败，请检查网络连接');
@@ -988,7 +992,8 @@ export const ContentWorkbenchModal: React.FC<ContentWorkbenchModalProps> = ({
           setAudioRows((prev) =>
             prev.map((row, idx) => (idx === rowIdx ? { ...row, zh } : row))
           );
-        }
+        },
+        { adminKey: cloudAdminKey, title }
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : '自动翻译失败，请检查网络连接');
