@@ -646,3 +646,21 @@ describe('autoSegmentBySilence 纯静音谷自由自动断句', () => {
     expect(aligned[5].endSec).toBeLessThanOrEqual(24.0);
   });
 });
+
+describe('口语评分同音数字与短句流利度', () => {
+  it('Lesson 1 读成 lesson one / lesson won / listen one 均应得高分且短句不过度扣流利分', () => {
+    const r1 = scoreSpokenSentence('Lesson 1', 'lesson one', 2200);
+    expect(r1.accuracy).toBe(100);
+    expect(r1.completeness).toBe(100);
+    expect(r1.overall).toBeGreaterThanOrEqual(95);
+
+    const r2 = scoreSpokenSentence('Lesson 1', 'lesson won', 2100);
+    expect(r2.accuracy).toBe(100);
+    expect(r2.completeness).toBe(100);
+    expect(r2.overall).toBeGreaterThanOrEqual(95);
+
+    const r3 = scoreSpokenSentence('Lesson 1', 'listen one', 2000);
+    expect(r3.completeness).toBe(100);
+    expect(r3.overall).toBeGreaterThanOrEqual(90);
+  });
+});

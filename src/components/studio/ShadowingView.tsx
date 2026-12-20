@@ -839,16 +839,23 @@ export const ShadowingView: React.FC<ShadowingViewProps> = ({
                       }}
                     >
                       {report.mode === 'scored' ? (
-                        <>
-                          <div className="flex items-center gap-3 font-mono-code text-[11px]">
-                            <span className="text-sky-400">准确 {report.accuracy}%</span>
-                            <span className="text-emerald-400">完整 {report.completeness}%</span>
-                            <span className="text-purple-400">流利 {report.fluency}%</span>
+                        <div className="w-full space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-3 font-mono-code text-[11px]">
+                              <span className="text-sky-400">准确 {report.accuracy}%</span>
+                              <span className="text-emerald-400">完整 {report.completeness}%</span>
+                              <span className="text-purple-400">流利 {report.fluency}%</span>
+                            </div>
+                            <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                              {report.feedback}
+                            </span>
                           </div>
-                          <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                            {report.feedback}
-                          </span>
-                        </>
+                          {report.recognizedText && (
+                            <div className="text-[11px] font-mono-code" style={{ color: 'var(--text-muted)' }}>
+                              识别结果：&ldquo;{report.recognizedText}&rdquo;
+                            </div>
+                          )}
+                        </div>
                       ) : (
                         <span className="text-[11px] text-amber-400">{report.feedback}</span>
                       )}

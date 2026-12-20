@@ -53,13 +53,50 @@ function phoneticRoughKey(word: string): string {
     .replace(/(.)\1+/g, '$1');
 }
 
+/**
+ * 常见数字同音词与高频口语识别混淆词等价组：
+ * 解决浏览器 SpeechRecognition 将 "Lesson one" 识别成 "lesson won" / "listen one"，
+ * 或 "two" -> "to/too"、"four" -> "for"、"eight" -> "ate" 导致误判漏读打低分的问题。
+ */
+const HOMOPHONE_GROUPS: string[][] = [
+  ['1', 'one', 'won'],
+  ['2', 'two', 'too', 'to'],
+  ['4', 'four', 'for', 'fore'],
+  ['8', 'eight', 'ate'],
+  ['0', 'zero', 'oh', 'o'],
+  ['lesson', 'listen'],
+  ['here', 'hear'],
+  ['there', 'their', 'theyre'],
+  ['no', 'know'],
+  ['right', 'write'],
+  ['sea', 'see'],
+  ['sun', 'son'],
+  ['meet', 'meat'],
+  ['hour', 'our'],
+  ['by', 'buy', 'bye'],
+  ['your', 'youre'],
+  ['its', 'it'],
+  ['wait', 'weight'],
+  ['week', 'weak'],
+  ['read', 'red'],
+];
+
+const HOMOPHONE_MAP = new Map<string, number>();
+HOMOPHONE_GROUPS.forEach((group, idx) => {
+  group.forEach((w) => HOMOPHONE_MAP.set(w, idx));
+});
+
 function wordSimilarity(expected: string, actual: string): number {
   if (expected === actual) return 1;
   if (!expected || !actual) return 0;
 
+  const g1 = HOMOPHONE_MAP.get(expected);
+  const g2 = HOMOPHONE_MAP.get(actual);
+  if (g1 !== undefined && g1 === g2) return 0.96;
+
   const dist = levenshtein(expected, actual);
   const charSim = 1 - dist / Math.max(expected.length, actual.length);
-  const phoneticBoost = phoneticRoughKey(expected) === phoneticRoughKey(actual) ? 0.85 : 0;
+  const phoneticBoost = phoneticRoughKey(expected) === phoneticRoughKey(actual) ? 0.88 : 0;
 
   return Math.max(charSim, phoneticBoost);
 }
@@ -155,17 +192,19 @@ export function scoreSpokenSentence(
   const completeness = Math.round((hitCount / expected.length) * 100);
   const accuracy = Math.round(((exactCount + closeCount * 0.72) / expected.length) * 100);
 
-  // 流利度估算：正常英语跟读约每词 320ms–650ms，过慢或极快略微扣分
-  let fluency = 92;
+  // 流利度估算：扣除点击「开始/结束」按钮的人手反应时间（短句宽容 ~900ms 缓冲），避免 Lesson 1 等短句误扣流利分
+  let fluency = 94;
   if (spokenDurationMs && spokenDurationMs > 300) {
-    const msPerWord = spokenDurationMs / Math.max(1, expected.length);
-    if (msPerWord >= 260 && msPerWord <= 780) {
-      fluency = Math.min(100, Math.max(82, Math.round(88 + (hitCount / expected.length) * 12)));
-    } else if (msPerWord < 260) {
-      fluency = Math.max(65, Math.round(78 + (hitCount / expected.length) * 10));
+    const overheadMs = expected.length <= 4 ? 950 : 650;
+    const effectiveMs = Math.max(expected.length * 280, spokenDurationMs - overheadMs);
+    const msPerWord = effectiveMs / Math.max(1, expected.length);
+    if (msPerWord >= 220 && msPerWord <= 1050) {
+      fluency = Math.min(100, Math.max(85, Math.round(90 + (hitCount / expected.length) * 10)));
+    } else if (msPerWord < 220) {
+      fluency = Math.max(72, Math.round(80 + (hitCount / expected.length) * 10));
     } else {
-      const slowRatio = Math.min(1, 780 / msPerWord);
-      fluency = Math.max(58, Math.round(92 * slowRatio));
+      const slowRatio = Math.min(1, 1050 / msPerWord);
+      fluency = Math.max(65, Math.round(94 * slowRatio));
     }
   }
 
