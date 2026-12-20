@@ -18,6 +18,9 @@ import {
   HardDrive,
   FileJson,
   Cloud,
+  Languages,
+  Search,
+  Square,
 } from 'lucide-react';
 import type { BookMeta, LessonData } from '../types/lesson';
 import {
@@ -26,12 +29,14 @@ import {
   loadBuiltinNce2SeedLessons,
 } from '../config/curriculum';
 import {
+  adminCleanupLegacyR2Audio,
   adminDeleteBook,
   adminDeleteLesson,
   adminFetchBookLessons,
   adminFetchBooks,
   adminSaveBook,
   adminSaveLessons,
+  adminTranslateSentences,
   checkCloudHealth,
   getSavedAdminKey,
   setSavedAdminKey,
@@ -75,8 +80,14 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
   const [bPublished, setBPublished] = useState(true);
   const [savingBook, setSavingBook] = useState(false);
 
-  // 一键迁移状态
+  // 一键迁移 / 批量 AI 翻译 / 筛选状态
   const [migratingNce2, setMigratingNce2] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlyMissingZh, setOnlyMissingZh] = useState(false);
+  const [isBatchTranslating, setIsBatchTranslating] = useState(false);
+  const [translateProgressText, setTranslateProgressText] = useState('');
+  const [isCleaningR2, setIsCleaningR2] = useState(false);
+  const batchTranslateAbortRef = React.useRef(false);
 
   // 课文与音频工作台弹窗
   const [workbenchTarget, setWorkbenchTarget] = useState<{
@@ -273,6 +284,93 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
       setError(err instanceof Error ? err.message : '迁移新概念2上云失败');
     } finally {
       setMigratingNce2(false);
+    }
+  };
+
+  const isMissingZh = (zh?: string) => {
+    const t = (zh ?? '').trim();
+    return !t || t === '（未提供对应中文翻译）';
+  };
+
+  const missingZhLessons = lessons.filter(
+    (l) => l.sentences.length > 0 && l.sentences.some((s) => isMissingZh(s.zh))
+  );
+
+  const filteredLessons = lessons.filter((l) => {
+    if (onlyMissingZh && !l.sentences.some((s) => isMissingZh(s.zh))) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(l.id).includes(q) ||
+      `l${l.id}`.includes(q) ||
+      l.title.toLowerCase().includes(q) ||
+      (l.zhTitle ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  /** 批量调用云端 Agnes AI 为当前教材所有缺翻译课文补齐地道中文译文 */
+  const handleBatchTranslateMissing = async () => {
+    if (!selectedBook || missingZhLessons.length === 0 || isBatchTranslating) return;
+    batchTranslateAbortRef.current = false;
+    setIsBatchTranslating(true);
+    setError(null);
+    setNotice(null);
+    let doneCount = 0;
+
+    try {
+      for (let i = 0; i < missingZhLessons.length; i++) {
+        if (batchTranslateAbortRef.current) break;
+        const lesson = missingZhLessons[i];
+        setTranslateProgressText(
+          `AI 翻译 (${i + 1}/${missingZhLessons.length}) · L${lesson.id} ${lesson.title}...`
+        );
+        const translations = await adminTranslateSentences(
+          adminKey,
+          lesson.sentences.map((s) => s.en),
+          lesson.title
+        );
+        const updatedSentences = lesson.sentences.map((s, idx) => ({
+          ...s,
+          zh: translations[idx]?.trim() || s.zh,
+        }));
+        await adminSaveLessons(adminKey, [{ ...lesson, sentences: updatedSentences }]);
+        doneCount++;
+      }
+      await loadLessons(adminKey, selectedBook.id);
+      setNotice(
+        batchTranslateAbortRef.current
+          ? `已暂停批量翻译，本次已完成 ${doneCount} 课`
+          : `批量 AI 翻译完成！已补齐 ${selectedBook.shortName} 共 ${doneCount} 课中文译文`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '批量 AI 翻译中断');
+    } finally {
+      setIsBatchTranslating(false);
+      setTranslateProgressText('');
+    }
+  };
+
+  /** 安全清理 R2 中未被任何 D1 课文引用的历史旧切片 */
+  const handleCleanupLegacyR2 = async () => {
+    if (isCleaningR2) return;
+    setIsCleaningR2(true);
+    setError(null);
+    setNotice(null);
+    try {
+      let totalDeleted = 0;
+      let rounds = 0;
+      let hasMore = true;
+      while (hasMore && rounds < 20) {
+        const res = await adminCleanupLegacyR2Audio(adminKey);
+        totalDeleted += res.deleted;
+        hasMore = res.hasMore && res.deleted > 0;
+        rounds++;
+      }
+      setNotice(`R2 清理完成！共安全回收 ${totalDeleted} 个未被引用的历史旧音频文件。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '清理 R2 旧音频失败');
+    } finally {
+      setIsCleaningR2(false);
     }
   };
 
@@ -552,6 +650,49 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {missingZhLessons.length > 0 && !isBatchTranslating && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBatchTranslateMissing()}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-emerald-400 flex items-center gap-1.5 cursor-pointer hover:bg-emerald-500/10"
+                      style={{ borderColor: 'rgba(16,185,129,0.4)' }}
+                      title="调用 Agnes AI 为当前教材所有缺翻译课文补齐地道中文译文"
+                    >
+                      <Languages className="w-3.5 h-3.5" />
+                      <span>批量 AI 补齐翻译 ({missingZhLessons.length}课)</span>
+                    </button>
+                  )}
+
+                  {isBatchTranslating && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        batchTranslateAbortRef.current = true;
+                      }}
+                      className="px-3 py-1.5 rounded-xl border text-xs font-semibold text-rose-400 flex items-center gap-1 cursor-pointer bg-rose-500/10"
+                      style={{ borderColor: 'rgba(244,63,94,0.4)' }}
+                    >
+                      <Square className="w-3 h-3 fill-rose-400" />
+                      <span>暂停翻译</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={isCleaningR2}
+                    onClick={() => void handleCleanupLegacyR2()}
+                    className="px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer hover:text-amber-400 hover:border-amber-400/50 disabled:opacity-50"
+                    style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
+                    title="安全扫描并删除 R2 中未被任何 D1 课文引用的历史旧切片"
+                  >
+                    {isCleaningR2 ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>清理 R2 旧文件</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() =>
@@ -602,20 +743,69 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                 </div>
               </div>
 
+              {translateProgressText && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-emerald-400 text-xs flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>{translateProgressText}</span>
+                </div>
+              )}
+
+              {/* 搜索与缺翻译筛选条 */}
+              {lessons.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-44">
+                    <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 opacity-50" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="按课号、英文或中文标题搜索..."
+                      className="w-full pl-8 pr-3 py-1.5 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-sky-400/40"
+                      style={{
+                        backgroundColor: 'var(--bg-secondary)',
+                        borderColor: 'var(--border-color)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyMissingZh((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition ${
+                      onlyMissingZh
+                        ? 'bg-amber-500/20 text-amber-400 border-amber-400/50'
+                        : 'hover:text-amber-400'
+                    }`}
+                    style={
+                      !onlyMissingZh
+                        ? { borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }
+                        : undefined
+                    }
+                  >
+                    仅看缺翻译 ({missingZhLessons.length})
+                  </button>
+                </div>
+              )}
+
               {loadingLessons ? (
                 <div className="py-12 flex justify-center">
                   <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
                 </div>
-              ) : lessons.length === 0 ? (
+              ) : filteredLessons.length === 0 ? (
                 <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                  本教材暂无云端课文，点击右上角「新增课文」或「音频识别建课」开始配置
+                  {lessons.length === 0
+                    ? '本教材暂无云端课文，点击右上角「新增课文」或「音频识别建课」开始配置'
+                    : '没有符合筛选条件的课文'}
                 </div>
               ) : (
                 <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
-                  {lessons.map((lesson) => {
+                  {filteredLessons.map((lesson) => {
                     const cloudAudioCount = lesson.sentences.filter((s) => Boolean(s.audioUrl)).length;
                     const allHasCloudAudio =
                       lesson.sentences.length > 0 && cloudAudioCount === lesson.sentences.length;
+                    const zhDoneCount = lesson.sentences.filter((s) => !isMissingZh(s.zh)).length;
+                    const allHasZh =
+                      lesson.sentences.length > 0 && zhDoneCount === lesson.sentences.length;
                     const busyKey = `${lesson.bookId}-${lesson.id}`;
 
                     return (
@@ -641,6 +831,9 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onGoBookshel
                             <span>{lesson.sentences.length} 句</span>
                             <span className={allHasCloudAudio ? 'text-emerald-400 font-semibold' : 'text-amber-400'}>
                               云端 R2 音频：{cloudAudioCount}/{lesson.sentences.length}
+                            </span>
+                            <span className={allHasZh ? 'text-emerald-400 font-semibold' : 'text-amber-400'}>
+                              中文译文：{zhDoneCount}/{lesson.sentences.length}
                             </span>
                           </div>
                         </div>

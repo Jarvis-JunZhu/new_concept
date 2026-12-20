@@ -3,11 +3,8 @@ import {
   getCachedAudioUrl,
   getRealAudioBlob,
   getRealAudioUrl,
-  setCachedAudioBlob,
   setRealAudioBlob,
 } from './audioCache';
-
-const OFFLINE_FLAG_KEY = 'nce2_kokoro_offline_ready_v1';
 
 export type ModelStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -20,152 +17,27 @@ export interface KokoroModelState {
 
 type ModelListener = (state: KokoroModelState) => void;
 
-let modelState: KokoroModelState = {
-  status: 'idle',
-  progress: 0,
-  detail: '准备加载 Kokoro-82M 语音模型...',
-  isOfflineCached:
-    typeof localStorage !== 'undefined' && localStorage.getItem(OFFLINE_FLAG_KEY) === '1',
+const modelState: KokoroModelState = {
+  status: 'ready',
+  progress: 100,
+  detail: '云端原声 MP3 播放模式 · 本地自动缓存',
+  isOfflineCached: false,
 };
-
-const listeners = new Set<ModelListener>();
-let worker: Worker | null = null;
-let initWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
-let nextRequestId = 1;
-const pendingGenerates = new Map<
-  number,
-  { resolve: (blob: Blob) => void; reject: (e: Error) => void }
->();
-
-function notifyModelState(patch: Partial<KokoroModelState>): void {
-  modelState = { ...modelState, ...patch };
-  listeners.forEach((fn) => fn(modelState));
-}
 
 export function getModelState(): KokoroModelState {
   return modelState;
 }
 
 export function subscribeModelState(listener: ModelListener): () => void {
-  listeners.add(listener);
   listener(modelState);
-  return () => {
-    listeners.delete(listener);
-  };
+  return () => {};
 }
 
-function ensureWorker(): Worker {
-  if (worker) return worker;
-
-  worker = new Worker(new URL('./kokoro.worker.ts', import.meta.url), {
-    type: 'module',
-  });
-
-  worker.onmessage = (event: MessageEvent) => {
-    const msg = event.data as
-      | { type: 'init-progress'; progress: number; detail: string }
-      | { type: 'init-ready' }
-      | { type: 'init-error'; error: string }
-      | { type: 'generate-done'; requestId: number; buffer: ArrayBuffer; mimeType: string }
-      | { type: 'generate-error'; requestId: number; error: string };
-
-    if (msg.type === 'init-progress') {
-      notifyModelState({
-        status: 'loading',
-        progress: msg.progress,
-        detail: msg.detail,
-      });
-      return;
-    }
-
-    if (msg.type === 'init-ready') {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(OFFLINE_FLAG_KEY, '1');
-      }
-      notifyModelState({
-        status: 'ready',
-        progress: 100,
-        isOfflineCached: true,
-        detail: 'Kokoro-82M 模型已就绪 · 支持离线使用',
-      });
-      const waiters = initWaiters;
-      initWaiters = [];
-      waiters.forEach((w) => w.resolve());
-      return;
-    }
-
-    if (msg.type === 'init-error') {
-      notifyModelState({
-        status: 'error',
-        detail: `Kokoro-82M 加载失败，已自动切换浏览器备用语音 (${msg.error})`,
-      });
-      const waiters = initWaiters;
-      initWaiters = [];
-      waiters.forEach((w) => w.reject(new Error(msg.error)));
-      return;
-    }
-
-    if (msg.type === 'generate-done') {
-      const pending = pendingGenerates.get(msg.requestId);
-      if (pending) {
-        pendingGenerates.delete(msg.requestId);
-        pending.resolve(new Blob([msg.buffer], { type: msg.mimeType }));
-      }
-      return;
-    }
-
-    if (msg.type === 'generate-error') {
-      const pending = pendingGenerates.get(msg.requestId);
-      if (pending) {
-        pendingGenerates.delete(msg.requestId);
-        pending.reject(new Error(msg.error));
-      }
-    }
-  };
-
-  return worker;
-}
-
-/**
- * 在后台 Web Worker 中初始化 Kokoro-82M-ONNX，绝不阻塞主线程 UI
- */
+/** 保留兼容空实现：项目已全面使用原版 MP3，不再下载或初始化本地 TTS 模型 */
 export function initKokoroModel(): Promise<void> {
-  if (modelState.status === 'ready') return Promise.resolve();
-
-  const isCachedBefore =
-    typeof localStorage !== 'undefined' && localStorage.getItem(OFFLINE_FLAG_KEY) === '1';
-
-  if (modelState.status === 'idle' || modelState.status === 'error') {
-    notifyModelState({
-      status: 'loading',
-      progress: isCachedBefore ? 30 : 2,
-      detail: isCachedBefore
-        ? '正在后台从本地离线缓存唤醒 Kokoro-82M...'
-        : '首次使用需下载 Kokoro-82M 模型 (约86MB，完成后可离线使用)...',
-    });
-    const w = ensureWorker();
-    w.postMessage({ type: 'init' });
-  }
-
-  return new Promise<void>((resolve, reject) => {
-    initWaiters.push({ resolve, reject });
-  });
+  return Promise.resolve();
 }
 
-function generateInWorker(
-  text: string,
-  voice: KokoroVoiceId,
-  priority: 'high' | 'low' = 'high'
-): Promise<Blob> {
-  const w = ensureWorker();
-  const requestId = nextRequestId++;
-  return new Promise<Blob>((resolve, reject) => {
-    pendingGenerates.set(requestId, { resolve, reject });
-    w.postMessage({ type: 'generate', requestId, text, voice, priority });
-  });
-}
-
-const inFlightSyntheses = new Map<string, Promise<string>>();
 const inFlightCloudFetches = new Map<string, Promise<string>>();
 
 async function fetchAndCacheCloudAudio(text: string, audioUrl: string): Promise<string> {
@@ -192,54 +64,6 @@ async function fetchAndCacheCloudAudio(text: string, audioUrl: string): Promise<
   }
 }
 
-function makeInFlightKey(voiceId: KokoroVoiceId, text: string): string {
-  return `${voiceId}::${text.trim()}`;
-}
-
-/**
- * 统一合成并持久化写入两级缓存（内存 + IndexedDB）：
- * 1. 先查缓存，命中则毫秒返回
- * 2. 若同一音色+同一句正在 Worker 中合成，直接复用该 Promise 避免重复推理
- * 3. Worker 只要生成了 Blob，无条件立即落盘缓存，绝不因中途切换句子而白白丢弃
- */
-async function synthesizeAndCache(
-  text: string,
-  voiceId: KokoroVoiceId,
-  priority: 'high' | 'low'
-): Promise<{ url: string; fromCache: boolean }> {
-  // 最高优先级：若用户导入并自动裁剪了该句真人录音，直接返回，跳过 AI 推理
-  const realUrl = await getRealAudioUrl(text);
-  if (realUrl) {
-    return { url: realUrl, fromCache: true };
-  }
-
-  const existingUrl = await getCachedAudioUrl(voiceId, text);
-  if (existingUrl) {
-    return { url: existingUrl, fromCache: true };
-  }
-
-  const key = makeInFlightKey(voiceId, text);
-  const inflight = inFlightSyntheses.get(key);
-  if (inflight) {
-    const url = await inflight;
-    return { url, fromCache: false };
-  }
-
-  const taskPromise = (async () => {
-    await initKokoroModel();
-    const blob = await generateInWorker(text, voiceId, priority);
-    return await setCachedAudioBlob(voiceId, text, blob);
-  })();
-
-  inFlightSyntheses.set(key, taskPromise);
-  try {
-    const url = await taskPromise;
-    return { url, fromCache: false };
-  } finally {
-    inFlightSyntheses.delete(key);
-  }
-}
-
 let activePrefetchRunId = 0;
 
 export interface PrefetchProgress {
@@ -262,49 +86,31 @@ function notifyPrefetchProgress(info: PrefetchProgress | null): void {
   prefetchListeners.forEach((fn) => fn(info));
 }
 
-/**
- * 取消尚未开始的后台预合成任务（如切换音色或离开课程时）
- */
+/** 取消尚未开始的后台预缓存任务 */
 export function cancelPrefetch(): void {
   activePrefetchRunId += 1;
-  if (worker) {
-    worker.postMessage({ type: 'clear-low-priority' });
-  }
 }
 
 /**
- * 供管理员后台使用的纯前端语音合成导出接口：生成标准 WAV Blob 以便上传 R2 云端存储
- */
-export async function synthesizeVoiceBlob(text: string, voiceId: KokoroVoiceId): Promise<Blob> {
-  await initKokoroModel();
-  return generateInWorker(text, voiceId, 'high');
-}
-
-/**
- * 后台流水线静默预缓存句子队列：
- * - 带云端 audioUrl 的句子：直接轻量化 fetch 拉取云端音频写入 IndexedDB，零本地模型依赖
- * - 无 audioUrl 的句子：仅在本地已缓存 Kokoro 模型时才进行预合成；否则跳过，彻底免除普通用户本地模型下载
+ * 后台流水线静默预缓存云端音频到 IndexedDB
  */
 export type PrefetchTarget = string | { text: string; audioUrl?: string };
 
 export async function prefetchSentences(
   targets: PrefetchTarget[],
-  voiceId: KokoroVoiceId,
+  _voiceId: KokoroVoiceId,
   onProgress?: (done: number, total: number) => void
 ): Promise<void> {
-  if (worker) {
-    worker.postMessage({ type: 'clear-low-priority' });
-  }
   const runId = ++activePrefetchRunId;
   const normalized = targets
     .map((item) =>
       typeof item === 'string' ? { text: item.trim(), audioUrl: undefined } : { text: item.text.trim(), audioUrl: item.audioUrl }
     )
-    .filter((item) => item.text.length > 0);
+    .filter((item) => item.text.length > 0 && Boolean(item.audioUrl));
 
   const uniqueMap = new Map<string, { text: string; audioUrl?: string }>();
   normalized.forEach((item) => {
-    const key = item.audioUrl ? `url::${item.audioUrl}` : `text::${item.text}`;
+    const key = `url::${item.audioUrl}`;
     if (!uniqueMap.has(key)) {
       uniqueMap.set(key, item);
     }
@@ -312,12 +118,6 @@ export async function prefetchSentences(
   const queue = Array.from(uniqueMap.values());
   const total = queue.length;
   if (total === 0) return;
-
-  const hasAnyCloudUrl = queue.some((q) => Boolean(q.audioUrl));
-  if (!hasAnyCloudUrl && !modelState.isOfflineCached) {
-    // 无云端音频且本地未缓存过模型：不主动下载 80MB+ 本地模型
-    return;
-  }
 
   let done = 0;
   for (const item of queue) {
@@ -329,8 +129,6 @@ export async function prefetchSentences(
         if (!existingBlob) {
           await fetchAndCacheCloudAudio(item.text, item.audioUrl);
         }
-      } else if (modelState.isOfflineCached) {
-        await synthesizeAndCache(item.text, voiceId, 'low');
       }
     } catch {
       // 单句预缓存失败不影响后续句子
@@ -653,26 +451,10 @@ async function playWithKokoroOrFallback(
       return;
     }
 
-    // 3. 彻底云端化：普通用户端不主动触发 80MB+ 本地 AI 模型下载，未配置云端音频时直接走浏览器系统英文语音兜底
-    if (!modelState.isOfflineCached) {
-      onCacheHit?.(false);
-      onSynthesizing?.(false);
-      speakWithBrowserTTS(text, accent, rate, token, onStart, onEnd, onError);
-      return;
-    }
-
+    // 3. 无原声与本地缓存时，直接走浏览器内置英文语音兜底（单字点读等场景）
     onCacheHit?.(false);
-    onSynthesizing?.(true);
-
-    const { url } = await synthesizeAndCache(text, voiceId, 'high');
     onSynthesizing?.(false);
-    if (token !== playbackToken) return;
-
-    // 当前句刚合成完毕开始播放时，立刻把下面的句子排入后台预缓存
-    triggerUpcoming();
-    playAudioUrl(url, rate, token, onStart, onEnd, () => {
-      speakWithBrowserTTS(text, accent, rate, token, onStart, onEnd, onError);
-    });
+    speakWithBrowserTTS(text, accent, rate, token, onStart, onEnd, onError);
   } catch {
     onSynthesizing?.(false);
     if (token !== playbackToken) return;

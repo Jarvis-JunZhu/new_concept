@@ -19,9 +19,40 @@ interface R2ObjectBody {
   writeHttpMetadata(headers: Headers): void;
 }
 
+interface R2ListResult {
+  objects: Array<{ key: string }>;
+  truncated: boolean;
+  cursor?: string;
+}
+
 interface R2Bucket {
   get(key: string, options?: { range?: { offset?: number; length?: number; suffix?: number } }): Promise<R2ObjectBody | null>;
+  head?(key: string): Promise<{ size: number; httpMetadata?: { contentType?: string }; writeHttpMetadata(headers: Headers): void } | null>;
   put(key: string, value: ArrayBuffer | ReadableStream | string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  delete?(keys: string | string[]): Promise<void>;
+  list?(options?: { limit?: number; cursor?: string; prefix?: string }): Promise<R2ListResult>;
+}
+
+function extractR2KeyFromAudioUrl(audioUrl?: string): string | null {
+  if (!audioUrl || typeof audioUrl !== 'string') return null;
+  if (!audioUrl.startsWith('/api/audio/')) return null;
+  try {
+    return decodeURIComponent(audioUrl.slice('/api/audio/'.length));
+  } catch {
+    return null;
+  }
+}
+
+async function deleteR2KeysBatch(bucket: R2Bucket | undefined, keys: string[]): Promise<number> {
+  if (!bucket || typeof bucket.delete !== 'function' || keys.length === 0) return 0;
+  const unique = Array.from(new Set(keys.filter(Boolean)));
+  let deleted = 0;
+  for (let i = 0; i < unique.length; i += 100) {
+    const chunk = unique.slice(i, i + 100);
+    await bucket.delete(chunk);
+    deleted += chunk.length;
+  }
+  return deleted;
 }
 
 interface Env {
@@ -188,12 +219,30 @@ export async function onRequest(context: EventContext): Promise<Response> {
   const subPath = url.pathname.replace(/^\/api\/?/, '');
   const method = request.method.toUpperCase();
 
-  // 1. 音频文件流式读取（R2，支持 Range，支持移动端 Safari 播放）
-  if (subPath.startsWith('audio/') && method === 'GET') {
+  // 1. 音频文件流式读取（R2，支持 GET/HEAD 与 Range，支持移动端 Safari 播放）
+  if (subPath.startsWith('audio/') && (method === 'GET' || method === 'HEAD')) {
     if (!env.AUDIO_BUCKET) {
       return jsonResponse({ error: 'R2 AUDIO_BUCKET 未绑定' }, 503);
     }
     const key = decodeURIComponent(subPath.slice('audio/'.length));
+
+    if (method === 'HEAD') {
+      const meta =
+        typeof env.AUDIO_BUCKET.head === 'function'
+          ? await env.AUDIO_BUCKET.head(key)
+          : await env.AUDIO_BUCKET.get(key);
+      if (!meta) return new Response(null, { status: 404 });
+      const headers = new Headers();
+      meta.writeHttpMetadata(headers);
+      if (!headers.get('Content-Type')) {
+        headers.set('Content-Type', key.toLowerCase().endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav');
+      }
+      headers.set('Content-Length', String(meta.size));
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      return new Response(null, { status: 200, headers });
+    }
+
     const rangeHeader = request.headers.get('Range');
 
     if (rangeHeader) {
@@ -473,11 +522,30 @@ export async function onRequest(context: EventContext): Promise<Response> {
   const adminBookMatch = /^admin\/books\/([^/]+)$/.exec(subPath);
   if (adminBookMatch && method === 'DELETE') {
     const bookId = decodeURIComponent(adminBookMatch[1]);
+    // 同步回收该教材在 R2 中关联的音频对象
+    const { results: lessonRows } = await env.DB.prepare(
+      `SELECT sentences_json FROM lessons WHERE book_id = ?`
+    )
+      .bind(bookId)
+      .all();
+    const r2Keys: string[] = [];
+    for (const r of lessonRows) {
+      try {
+        const sents = JSON.parse(String(r.sentences_json ?? '[]')) as Array<{ audioUrl?: string }>;
+        sents.forEach((s) => {
+          const k = extractR2KeyFromAudioUrl(s.audioUrl);
+          if (k) r2Keys.push(k);
+        });
+      } catch {
+        // 忽略单行 JSON 异常
+      }
+    }
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM lessons WHERE book_id = ?`).bind(bookId),
       env.DB.prepare(`DELETE FROM books WHERE id = ?`).bind(bookId),
     ]);
-    return jsonResponse({ ok: true });
+    const deletedAudioCount = await deleteR2KeysBatch(env.AUDIO_BUCKET, r2Keys);
+    return jsonResponse({ ok: true, deletedAudioCount });
   }
 
   const adminBookLessonsMatch = /^admin\/books\/([^/]+)\/lessons$/.exec(subPath);
@@ -545,10 +613,80 @@ export async function onRequest(context: EventContext): Promise<Response> {
   if (adminSingleLessonMatch && method === 'DELETE') {
     const bookId = decodeURIComponent(adminSingleLessonMatch[1]);
     const lessonId = Number(adminSingleLessonMatch[2]);
+    const existingRow = await env.DB.prepare(
+      `SELECT sentences_json FROM lessons WHERE book_id = ? AND lesson_id = ?`
+    )
+      .bind(bookId, lessonId)
+      .first();
     await env.DB.prepare(`DELETE FROM lessons WHERE book_id = ? AND lesson_id = ?`)
       .bind(bookId, lessonId)
       .run();
-    return jsonResponse({ ok: true });
+
+    let deletedAudioCount = 0;
+    if (existingRow) {
+      try {
+        const sents = JSON.parse(String(existingRow.sentences_json ?? '[]')) as Array<{ audioUrl?: string }>;
+        const keys = sents
+          .map((s) => extractR2KeyFromAudioUrl(s.audioUrl))
+          .filter((k): k is string => Boolean(k));
+        deletedAudioCount = await deleteR2KeysBatch(env.AUDIO_BUCKET, keys);
+      } catch {
+        // 忽略异常
+      }
+    }
+    return jsonResponse({ ok: true, deletedAudioCount });
+  }
+
+  // 安全清理 R2 中未被任何 D1 课文引用的历史孤儿音频（如旧版硬切分片）
+  if (subPath === 'admin/r2/cleanup-legacy' && method === 'POST') {
+    if (!env.AUDIO_BUCKET || typeof env.AUDIO_BUCKET.list !== 'function' || typeof env.AUDIO_BUCKET.delete !== 'function') {
+      return jsonResponse({ error: 'R2 AUDIO_BUCKET 不支持 list/delete 操作' }, 503);
+    }
+
+    const { results: allLessons } = await env.DB.prepare(`SELECT sentences_json FROM lessons`).all();
+    const activeKeys = new Set<string>();
+    for (const r of allLessons) {
+      try {
+        const sents = JSON.parse(String(r.sentences_json ?? '[]')) as Array<{ audioUrl?: string }>;
+        sents.forEach((s) => {
+          const k = extractR2KeyFromAudioUrl(s.audioUrl);
+          if (k) activeKeys.add(k);
+        });
+      } catch {
+        // 忽略异常
+      }
+    }
+
+    const orphanKeys: string[] = [];
+    let cursor: string | undefined;
+    let scanned = 0;
+    const maxDeletePerCall = 1000;
+    let hasMore = false;
+
+    do {
+      const page = await env.AUDIO_BUCKET.list({ limit: 500, cursor });
+      for (const obj of page.objects) {
+        scanned++;
+        if (!activeKeys.has(obj.key)) {
+          orphanKeys.push(obj.key);
+          if (orphanKeys.length >= maxDeletePerCall) {
+            hasMore = true;
+            break;
+          }
+        }
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+      if (orphanKeys.length >= maxDeletePerCall) break;
+    } while (cursor);
+
+    const deleted = await deleteR2KeysBatch(env.AUDIO_BUCKET, orphanKeys);
+    return jsonResponse({
+      ok: true,
+      activeKeysCount: activeKeys.size,
+      scanned,
+      deleted,
+      hasMore: hasMore || Boolean(cursor),
+    });
   }
 
   // 上传单句/整课音频到 R2 对象存储

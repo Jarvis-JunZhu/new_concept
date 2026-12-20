@@ -196,3 +196,19 @@ export async function adminTranslateSentences(
   const data = await parseJsonSafe<{ ok: boolean; translations: string[] }>(res);
   return data.translations ?? [];
 }
+
+/** 管理员安全清理 R2 中未被 D1 引用的历史孤儿音频 */
+export async function adminCleanupLegacyR2Audio(
+  adminKey: string
+): Promise<{ activeKeysCount: number; scanned: number; deleted: number; hasMore: boolean }> {
+  const res = await fetch('/api/admin/r2/cleanup-legacy', {
+    method: 'POST',
+    headers: adminHeaders(adminKey),
+  });
+  return parseJsonSafe<{
+    activeKeysCount: number;
+    scanned: number;
+    deleted: number;
+    hasMore: boolean;
+  }>(res);
+}
